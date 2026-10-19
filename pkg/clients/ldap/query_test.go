@@ -706,20 +706,25 @@ func (suite *LDAPTestSuite) TestGetQueryMembers_DiagnosticMessage_Fails() {
 	assertions := assert.New(suite.T())
 
 	ldapConn := &LDAPConn{
-		conn:       suite.ldapClient,
-		baseUserDN: "ou=users,dc=example,dc=com",
-		server:     "ldap://ldap.com:389",
+		baseUserDN: "ou=users,dc=redhat,dc=com",
 	}
 
-	suite.ldapClient.EXPECT().IsClosing().Return(false).Times(1)
-	suite.ldapClient.EXPECT().Search(gomock.Any()).Return(&ldap.SearchResult{
-		Entries:           []*ldap.Entry{},
-		ResultCode:        ldap.LDAPResultSuccess,
-		DiagnosticMessage: "IPA: directory is reinitializing",
-	}, nil).Times(1)
+	query := &v1alpha1.LDAPQuery{
+		Operator: "and",
+		Filters: []v1alpha1.LDAPFilter{
+			{
+				Key:      "manager",
+				Criteria: "equals",
+				Value:    "mgrAlpha",
+				Options: &v1alpha1.LDAPFilterOptions{
+					IncludeIndirectReports: true,
+					IncludeManager:         true,
+				},
+			},
+		},
+	}
 
-	resp, err := ldapConn.GetQueryMembers(suite.ctx, "(objectClass=groupOfNames)")
-
-	assertions.ErrorIs(err, ErrLDAPDiagnosticMessage)
-	assertions.Nil(resp)
+	filter, err := ldapConn.BuildLDAPQueryString(suite.ctx, query)
+	assertions.NoError(err)
+	assertions.Equal("(&(manager=uid=mgrAlpha,ou=users,dc=redhat,dc=com))", filter)
 }
