@@ -285,3 +285,25 @@ func (suite *LDAPTestSuite) TestBuildLDAPQueryFromSpec_MixOperator() {
 	assertions.NoError(err)
 	assertions.Equal("(&(manager=uid=ticramer,ou=users,dc=redhat,dc=com)(!(employeeType=external employee)))", filter)
 }
+
+func (suite *LDAPTestSuite) TestGetQueryMembers_DiagnosticMessage_Fails() {
+	assertions := assert.New(suite.T())
+
+	ldapConn := &LDAPConn{
+		conn:       suite.ldapClient,
+		baseUserDN: "ou=users,dc=example,dc=com",
+		server:     "ldap://ldap.com:389",
+	}
+
+	suite.ldapClient.EXPECT().IsClosing().Return(false).Times(1)
+	suite.ldapClient.EXPECT().Search(gomock.Any()).Return(&ldap.SearchResult{
+		Entries:           []*ldap.Entry{},
+		ResultCode:        ldap.LDAPResultSuccess,
+		DiagnosticMessage: "IPA: directory is reinitializing",
+	}, nil).Times(1)
+
+	resp, err := ldapConn.GetQueryMembers(suite.ctx, "(objectClass=groupOfNames)")
+
+	assertions.ErrorIs(err, ErrLDAPDiagnosticMessage)
+	assertions.Nil(resp)
+}
