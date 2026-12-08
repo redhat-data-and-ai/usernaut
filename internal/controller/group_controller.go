@@ -273,8 +273,7 @@ func (r *GroupReconciler) fetchQueryMembers(ctx context.Context, query *usernaut
 	if includeIndirectReports && queryHasManagerFilter(query) {
 		// Fail fast on an invalid query.
 		if _, err := r.LdapConn.BuildLDAPQueryFromSpec(ctx, query); err != nil {
-			log.WithError(err).Error("failed to build ldap query from spec")
-			return nil, err
+			return nil, fmt.Errorf("invalid ldap query: %w", err)
 		}
 		log.Info("has manager filter, walking reporting chain for indirect reports")
 		reportsCache := make(map[string][]string)
@@ -356,8 +355,7 @@ func (r *GroupReconciler) runLDAPQuery(ctx context.Context, query *usernautdevv1
 
 	queryString, err := r.LdapConn.BuildLDAPQueryFromSpec(ctx, query)
 	if err != nil {
-		log.WithError(err).Error("failed to build ldap query from spec")
-		return nil, err
+		return nil, fmt.Errorf("building ldap query: %w", err)
 	}
 	log = log.WithField("query_string", queryString)
 
@@ -376,8 +374,7 @@ func (r *GroupReconciler) runLDAPQuery(ctx context.Context, query *usernautdevv1
 			}
 		}
 	}
-	log.WithError(err).Error("failed to fetch users from LDAP using the query after retries")
-	return nil, err
+	return nil, fmt.Errorf("fetching users from LDAP after retries: %w", err)
 }
 
 // expandManagerQuery returns a copy of query with each manager filter widened by its
@@ -404,7 +401,8 @@ func expandManagerQuery(query *usernautdevv1alpha1.LDAPQuery, subManagers map[ma
 		if strings.EqualFold(strings.TrimSpace(filter.Criteria), "not") {
 			groupOp, subCriteria = "and", "not"
 		}
-		group := []usernautdevv1alpha1.LDAPFilter{filter}
+		group := make([]usernautdevv1alpha1.LDAPFilter, 0, 1+len(subs))
+		group = append(group, filter)
 		for _, sub := range subs {
 			group = append(group, usernautdevv1alpha1.LDAPFilter{Key: filter.Key, Criteria: subCriteria, Value: sub})
 		}

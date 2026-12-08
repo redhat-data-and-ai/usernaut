@@ -3,16 +3,14 @@ package controller
 import (
 	"context"
 	"errors"
-	"sort"
-	"strconv"
-	"strings"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	usernautdevv1alpha1 "github.com/redhat-data-and-ai/usernaut/api/v1alpha1"
-	"github.com/redhat-data-and-ai/usernaut/pkg/clients/ldap"
+	"github.com/redhat-data-and-ai/usernaut/internal/controller/mocks"
 )
 
 func TestQueryHasManagerFilter(t *testing.T) {
@@ -150,75 +148,7 @@ func TestExtractManagerUIDsFromQuery(t *testing.T) {
 	}
 }
 
-// fakeDirectory is an in-memory LDAP that evaluates LDAPQuery specs.
-type fakeDirectory struct {
-	ldap.LDAPClient
-	people        map[string]map[string]string // uid -> attribute -> value
-	queries       []*usernautdevv1alpha1.LDAPQuery
-	failReportsOf string // fail the walk search for this manager UID
-}
-
-func (f *fakeDirectory) BuildLDAPQueryFromSpec(_ context.Context, query *usernautdevv1alpha1.LDAPQuery) (string, error) {
-	if hasMixedFilterItem(query) {
-		return "", errors.New("filter item cannot have both key/criteria/value and ldap_query")
-	}
-	f.queries = append(f.queries, query)
-	return strconv.Itoa(len(f.queries) - 1), nil
-}
-
-func (f *fakeDirectory) GetQueryMembers(_ context.Context, id string) ([]string, error) {
-	idx, _ := strconv.Atoi(id)
-	query := f.queries[idx]
-	if f.failReportsOf != "" && len(query.Filters) == 1 && query.Filters[0].Value == f.failReportsOf {
-		return nil, errors.New("ldap unavailable")
-	}
-	result := []string{}
-	for uid, attrs := range f.people {
-		if matchQuery(query, attrs) {
-			result = append(result, uid)
-		}
-	}
-	sort.Strings(result)
-	return result, nil
-}
-
-// hasMixedFilterItem mirrors the builder's check for items with both key/value and ldap_query.
-func hasMixedFilterItem(query *usernautdevv1alpha1.LDAPQuery) bool {
-	for _, filter := range query.Filters {
-		if filter.LDAPQuery != nil && (filter.Key != "" || filter.Criteria != "" || filter.Value != "" || hasMixedFilterItem(filter.LDAPQuery)) {
-			return true
-		}
-	}
-	return false
-}
-
-func matchQuery(query *usernautdevv1alpha1.LDAPQuery, attrs map[string]string) bool {
-	isAnd := strings.EqualFold(query.Operator, "and")
-	for _, filter := range query.Filters {
-		var ok bool
-		if filter.LDAPQuery != nil {
-			ok = matchQuery(filter.LDAPQuery, attrs)
-		} else {
-			actual, want := strings.ToLower(attrs[filter.Key]), strings.ToLower(filter.Value)
-			switch filter.Criteria {
-			case "equals":
-				ok = actual == want
-			case "not":
-				ok = actual != want
-			case "contains":
-				ok = strings.Contains(actual, want)
-			}
-		}
-		if ok != isAnd {
-			return ok
-		}
-	}
-	return isAnd
-}
-
-func person(manager, co string) map[string]string {
-	return map[string]string{"manager": manager, "co": co}
-}
+var errLDAPUnavailable = errors.New("ldap unavailable")
 
 func mgr(criteria, uid string) usernautdevv1alpha1.LDAPFilter {
 	return usernautdevv1alpha1.LDAPFilter{Key: "manager", Criteria: criteria, Value: uid}
@@ -236,124 +166,172 @@ func query(op string, filters ...usernautdevv1alpha1.LDAPFilter) *usernautdevv1a
 	return &usernautdevv1alpha1.LDAPQuery{Operator: op, Filters: filters}
 }
 
-// sampleOrg:
-//
-//	a                          b
-//	└── a1 (usa)               └── b1 (ind)
-//	    ├── x (ind)                ├── p (usa)
-//	    └── y (usa)                └── q (ind)
-func sampleOrg() map[string]map[string]string {
-	return map[string]map[string]string{
-		"a":  person("ceo", "usa"),
-		"b":  person("ceo", "usa"),
-		"a1": person("a", "usa"),
-		"x":  person("a1", "ind"),
-		"y":  person("a1", "usa"),
-		"b1": person("b", "ind"),
-		"p":  person("b1", "usa"),
-		"q":  person("b1", "ind"),
-	}
+// expectWalk expects one walk search for person's direct reports.
+func expectWalk(m *mocks.MockLDAPClient, person string, reports ...string) {
+	m.EXPECT().BuildLDAPQueryFromSpec(gomock.Any(), query("and", mgr("equals", person))).Return(person, nil)
+	m.EXPECT().GetQueryMembers(gomock.Any(), person).Return(reports, nil)
 }
 
-func fetchMembers(t *testing.T, org map[string]map[string]string, q *usernautdevv1alpha1.LDAPQuery, indirect bool) []string {
-	t.Helper()
-	r := &GroupReconciler{LdapConn: &fakeDirectory{people: org}}
-	got, err := r.fetchQueryMembers(context.Background(), q, indirect)
-	require.NoError(t, err)
-	return got
-}
-
-// The walk must pass through a1 (usa) to reach x (ind).
-func TestFetchQueryMembers_WalkIgnoresNonManagerFilters(t *testing.T) {
+func TestExpandManagerQuery(t *testing.T) {
 	t.Parallel()
-	q := query("and", coIs("ind"), group("or", mgr("equals", "a"), mgr("equals", "b")))
-
-	assert.ElementsMatch(t, []string{"b1"}, fetchMembers(t, sampleOrg(), q, false))
-	assert.ElementsMatch(t, []string{"x", "b1", "q"}, fetchMembers(t, sampleOrg(), q, true))
-}
-
-// Each manager keeps its own condition: India under a, USA under b.
-func TestFetchQueryMembers_ConditionsStayOnTheirOwnManager(t *testing.T) {
-	t.Parallel()
-	q := query("or",
-		group("and", mgr("equals", "a"), coIs("ind")),
-		group("and", mgr("equals", "b"), coIs("usa")),
-	)
-	assert.ElementsMatch(t, []string{"x", "p"}, fetchMembers(t, sampleOrg(), q, true))
-}
-
-// not excludes a's whole tree, not only a's direct reports.
-func TestFetchQueryMembers_NotExcludesWholeTree(t *testing.T) {
-	t.Parallel()
-	q := query("and", coIs("ind"), mgr("not", "a"))
-	assert.ElementsMatch(t, []string{"b1", "q"}, fetchMembers(t, sampleOrg(), q, true))
-}
-
-func TestFetchQueryMembers_WalkErrorFailsInsteadOfDroppingMembers(t *testing.T) {
-	t.Parallel()
-	r := &GroupReconciler{LdapConn: &fakeDirectory{people: sampleOrg(), failReportsOf: "a1"}}
-	_, err := r.fetchQueryMembers(context.Background(), query("and", mgr("equals", "a")), true)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "a1")
-}
-
-func TestFetchQueryMembers_ReportingCycleTerminates(t *testing.T) {
-	t.Parallel()
-	org := map[string]map[string]string{
-		"root":  person("loopB", "usa"),
-		"loopA": person("root", "usa"),
-		"loopB": person("loopA", "ind"),
-	}
-	q := query("and", coIs("ind"), mgr("equals", "root"))
-	assert.ElementsMatch(t, []string{"loopB"}, fetchMembers(t, org, q, true))
-}
-
-// rajesh contains "raj" but is not under a *ctri* manager.
-//
-//	ctrielof          actrin            someoneElse
-//	└── raj           └── anu           └── rajesh
-//	    └── dev1          └── dev2          └── dev9
-func TestFetchQueryMembers_ContainsWalksExactlyBelowMatchingManagers(t *testing.T) {
-	t.Parallel()
-	org := map[string]map[string]string{
-		"ctrielof":    person("ceo", "usa"),
-		"actrin":      person("ceo", "usa"),
-		"someoneElse": person("ceo", "usa"),
-		"raj":         person("ctrielof", "ind"),
-		"dev1":        person("raj", "ind"),
-		"anu":         person("actrin", "ind"),
-		"dev2":        person("anu", "ind"),
-		"rajesh":      person("someoneElse", "ind"),
-		"dev9":        person("rajesh", "ind"),
-	}
-	q := query("and", mgr("contains", "ctri"))
-
-	assert.ElementsMatch(t, []string{"raj", "anu"}, fetchMembers(t, org, q, false))
-	assert.ElementsMatch(t, []string{"raj", "dev1", "anu", "dev2"}, fetchMembers(t, org, q, true))
-}
-
-// Invalid items must stay rejected after widening.
-func TestFetchQueryMembers_InvalidMixedFilterRejected(t *testing.T) {
-	t.Parallel()
+	exact := func(v string) managerWalkKey { return managerWalkKey{value: v} }
 	mixed := group("or", mgr("equals", "a"))
-	mixed.Key, mixed.Criteria, mixed.Value = "co", "equals", "ind"
+	mixed.Key, mixed.Value = "co", "ind"
+	mixedWant := group("or", mgr("equals", "a"), mgr("equals", "a1"))
+	mixedWant.Key, mixedWant.Value = "co", "ind"
 
-	r := &GroupReconciler{LdapConn: &fakeDirectory{people: sampleOrg()}}
-	_, err := r.fetchQueryMembers(context.Background(), query("and", mixed), true)
-	require.Error(t, err)
+	tests := []struct {
+		name string
+		in   *usernautdevv1alpha1.LDAPQuery
+		subs map[managerWalkKey][]string
+		want *usernautdevv1alpha1.LDAPQuery
+	}{
+		{
+			name: "equals under and is wrapped in or",
+			in:   query("and", coIs("ind"), mgr("equals", "a")),
+			subs: map[managerWalkKey][]string{exact("a"): {"a1"}},
+			want: query("and", coIs("ind"), group("or", mgr("equals", "a"), mgr("equals", "a1"))),
+		},
+		{
+			name: "equals under or is spliced",
+			in:   query("or", mgr("equals", "a"), mgr("equals", "b")),
+			subs: map[managerWalkKey][]string{exact("a"): {"a1"}},
+			want: query("or", mgr("equals", "a"), mgr("equals", "a1"), mgr("equals", "b")),
+		},
+		{
+			name: "not under and excludes the whole tree",
+			in:   query("and", coIs("ind"), mgr("not", "a")),
+			subs: map[managerWalkKey][]string{exact("a"): {"a1"}},
+			want: query("and", coIs("ind"), mgr("not", "a"), mgr("not", "a1")),
+		},
+		{
+			name: "not under or is wrapped in and",
+			in:   query("or", coIs("ind"), mgr("not", "a")),
+			subs: map[managerWalkKey][]string{exact("a"): {"a1"}},
+			want: query("or", coIs("ind"), group("and", mgr("not", "a"), mgr("not", "a1"))),
+		},
+		{
+			name: "each manager keeps its own condition",
+			in: query("or",
+				group("and", mgr("equals", "a"), coIs("ind")),
+				group("and", mgr("equals", "b"), coIs("usa"))),
+			subs: map[managerWalkKey][]string{exact("a"): {"a1"}, exact("b"): {"b1"}},
+			want: query("or",
+				group("and", group("or", mgr("equals", "a"), mgr("equals", "a1")), coIs("ind")),
+				group("and", group("or", mgr("equals", "b"), mgr("equals", "b1")), coIs("usa"))),
+		},
+		{
+			name: "contains only at the top, sub-managers exact",
+			in:   query("or", mgr("contains", "ctri"), mgr("equals", "ctri")),
+			subs: map[managerWalkKey][]string{{contains: true, value: "ctri"}: {"raj"}, exact("ctri"): {"dev"}},
+			want: query("or", mgr("contains", "ctri"), mgr("equals", "raj"), mgr("equals", "ctri"), mgr("equals", "dev")),
+		},
+		{
+			name: "no sub-managers leaves the query unchanged",
+			in:   query("and", coIs("ind"), mgr("equals", "a")),
+			subs: map[managerWalkKey][]string{},
+			want: query("and", coIs("ind"), mgr("equals", "a")),
+		},
+		{
+			name: "nested item keeps its own key and value",
+			in:   query("and", mixed),
+			subs: map[managerWalkKey][]string{exact("a"): {"a1"}},
+			want: query("and", mixedWant),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, expandManagerQuery(tt.in, tt.subs))
+		})
+	}
 }
 
-// An exact value that looks like "contains:..." is still walked exactly.
-func TestFetchQueryMembers_ExactValueNotTreatedAsContains(t *testing.T) {
+// a -> a1 -> {x, y}: only a1 has reports; each person is searched once.
+func TestFindSubManagers_WalksAllLevels(t *testing.T) {
 	t.Parallel()
-	org := map[string]map[string]string{
-		"contains:a": person("ceo", "usa"),
-		"z":          person("contains:a", "usa"),
-		"z1":         person("z", "ind"),
-		"a":          person("ceo", "usa"),
-		"w":          person("a", "usa"),
-		"w1":         person("w", "ind"),
-	}
-	q := query("and", mgr("equals", "contains:a"))
-	assert.ElementsMatch(t, []string{"z", "z1"}, fetchMembers(t, org, q, true))
+	m := mocks.NewMockLDAPClient(gomock.NewController(t))
+	expectWalk(m, "a", "a1")
+	expectWalk(m, "a1", "x", "y")
+	expectWalk(m, "x")
+	expectWalk(m, "y")
+
+	r := &GroupReconciler{LdapConn: m}
+	subs, err := r.findSubManagers(context.Background(), []string{"a"}, false, map[string][]string{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a1"}, subs)
+}
+
+func TestFindSubManagers_ReportingCycleTerminates(t *testing.T) {
+	t.Parallel()
+	m := mocks.NewMockLDAPClient(gomock.NewController(t))
+	expectWalk(m, "root", "loopA")
+	expectWalk(m, "loopA", "loopB")
+	expectWalk(m, "loopB", "root")
+
+	r := &GroupReconciler{LdapConn: m}
+	subs, err := r.findSubManagers(context.Background(), []string{"root"}, false, map[string][]string{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"loopA", "loopB"}, subs)
+}
+
+func TestFindSubManagers_WalkErrorFails(t *testing.T) {
+	t.Parallel()
+	m := mocks.NewMockLDAPClient(gomock.NewController(t))
+	expectWalk(m, "a", "a1")
+	m.EXPECT().BuildLDAPQueryFromSpec(gomock.Any(), query("and", mgr("equals", "a1"))).Return("a1", nil)
+	m.EXPECT().GetQueryMembers(gomock.Any(), "a1").Return(nil, errLDAPUnavailable).Times(3)
+
+	r := &GroupReconciler{LdapConn: m}
+	_, err := r.findSubManagers(context.Background(), []string{"a"}, false, map[string][]string{})
+	require.ErrorIs(t, err, errLDAPUnavailable)
+	assert.Contains(t, err.Error(), `walking reports of "a1"`)
+}
+
+// Starts are the reports of *ctri* managers; below them the walk is exact.
+func TestFindSubManagersForContains(t *testing.T) {
+	t.Parallel()
+	m := mocks.NewMockLDAPClient(gomock.NewController(t))
+	m.EXPECT().BuildLDAPQueryFromSpec(gomock.Any(), query("and", mgr("contains", "ctri"))).Return("contains", nil)
+	m.EXPECT().GetQueryMembers(gomock.Any(), "contains").Return([]string{"raj", "anu"}, nil)
+	expectWalk(m, "raj", "dev1")
+	expectWalk(m, "anu")
+	expectWalk(m, "dev1")
+
+	r := &GroupReconciler{LdapConn: m}
+	subs, err := r.findSubManagersForContains(context.Background(), "ctri", map[string][]string{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"raj"}, subs)
+}
+
+// Walks by manager only, then runs the widened query once.
+func TestFetchQueryMembers_RunsExpandedQueryOnce(t *testing.T) {
+	t.Parallel()
+	m := mocks.NewMockLDAPClient(gomock.NewController(t))
+	in := query("and", coIs("ind"), group("or", mgr("equals", "a"), mgr("equals", "b")))
+	m.EXPECT().BuildLDAPQueryFromSpec(gomock.Any(), in).Return("validate", nil)
+	expectWalk(m, "a", "a1")
+	expectWalk(m, "a1", "x")
+	expectWalk(m, "x")
+	expectWalk(m, "b")
+	final := query("and", coIs("ind"), group("or", mgr("equals", "a"), mgr("equals", "a1"), mgr("equals", "b")))
+	m.EXPECT().BuildLDAPQueryFromSpec(gomock.Any(), final).Return("final", nil)
+	m.EXPECT().GetQueryMembers(gomock.Any(), "final").Return([]string{"x", "x"}, nil)
+
+	r := &GroupReconciler{LdapConn: m}
+	got, err := r.fetchQueryMembers(context.Background(), in, true)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"x"}, got)
+}
+
+func TestFetchQueryMembers_InvalidQueryFailsBeforeWalk(t *testing.T) {
+	t.Parallel()
+	errInvalid := errors.New("invalid")
+	m := mocks.NewMockLDAPClient(gomock.NewController(t))
+	in := query("and", mgr("equals", "a"))
+	m.EXPECT().BuildLDAPQueryFromSpec(gomock.Any(), in).Return("", errInvalid)
+
+	r := &GroupReconciler{LdapConn: m}
+	_, err := r.fetchQueryMembers(context.Background(), in, true)
+	require.ErrorIs(t, err, errInvalid)
 }
