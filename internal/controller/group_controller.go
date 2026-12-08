@@ -452,7 +452,7 @@ func replaceManagerInFilters(filters []usernautdevv1alpha1.LDAPFilter, replaceme
 			continue
 		}
 
-		value := filter.Value // asakala
+		value := filter.Value
 		criteria := strings.ToLower(strings.TrimSpace(filter.Criteria))
 
 		if strings.EqualFold(strings.TrimSpace(filter.Key), "manager") && criteria == "equals" {
