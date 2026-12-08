@@ -279,9 +279,8 @@ type LDAPFetchResult struct {
 }
 
 // fetchQueryMembers runs the LDAP query and, when the query has a manager filter and
-// includeIndirectReports is true, expands each mid-level manager under the query managers
-// by re-running the same filters with that manager replaced. visited tracks UIDs already
-// expanded to avoid cycles; pass nil for the top-level call (a new map is allocated).
+// indirect reports are enabled, expands each manager's direct and indirect reports
+// to the query members.
 func (r *GroupReconciler) fetchQueryMembers(ctx context.Context, query *usernautdevv1alpha1.LDAPQuery, includeIndirectReports bool) ([]string, error) {
 	log := logger.Logger(ctx).WithField("fetching query members", query)
 
