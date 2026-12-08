@@ -278,95 +278,6 @@ type LDAPFetchResult struct {
 	ActiveUserList         []string // UIDs of active users
 }
 
-// fetchDirectAndIndirectManagersForManager walks the reporting tree under managerUID using
-// a manager-only filter at each level and returns the combined direct and indirect manager reports.
-func (r *GroupReconciler) fetchDirectAndIndirectManagersForManager(ctx context.Context, managerUID string) ([]string, error) {
-	log := logger.Logger(ctx).WithFields(logrus.Fields{
-		"manager": managerUID,
-	})
-
-	directReports, err := r.fetchManagerOnlyQueryMembers(ctx, managerUID)
-	if err != nil {
-		return nil, err
-	}
-	if len(directReports) == 0 {
-		return []string{}, nil
-	}
-
-	seen := map[string]struct{}{managerUID: {}}
-	allReports := make([]string, 0)
-	queue := make([]string, 0, len(directReports))
-	queue = append(queue, directReports...)
-
-	for len(queue) > 0 {
-		member := queue[len(queue)-1]
-		queue = queue[:len(queue)-1]
-		if _, exists := seen[member]; exists {
-			continue
-		}
-		seen[member] = struct{}{}
-
-		nestedReports, err := r.fetchManagerOnlyQueryMembers(ctx, member)
-		if err != nil {
-			log.WithError(err).WithField("member", member).Error("error fetching nested manager reports")
-			return nil, err
-		}
-
-		isManager := len(nestedReports) > 0
-		if isManager {
-			allReports = append(allReports, member)
-			queue = append(queue, nestedReports...)
-		}
-	}
-
-	return r.deduplicateMembers(allReports), nil
-}
-
-// fetchManagerOnlyQueryMembers builds and runs an LDAP query with only a manager equals filter.
-func (r *GroupReconciler) fetchManagerOnlyQueryMembers(ctx context.Context, managerUID string) ([]string, error) {
-	managerOnlyQuery := &usernautdevv1alpha1.LDAPQuery{
-		Operator: "and",
-		Filters: []usernautdevv1alpha1.LDAPFilter{
-			{
-				Key:      "manager",
-				Criteria: "equals",
-				Value:    managerUID,
-			},
-		},
-	}
-
-	queryString, err := r.LdapConn.BuildLDAPQueryFromSpec(ctx, managerOnlyQuery)
-	if err != nil {
-		return nil, err
-	}
-	return r.getQueryMembersWithRetry(ctx, queryString)
-}
-
-// getQueryMembersWithRetry runs GetQueryMembers with a short retry loop for transient failures.
-func (r *GroupReconciler) getQueryMembersWithRetry(ctx context.Context, queryString string) ([]string, error) {
-	log := logger.Logger(ctx).WithField("query_string", queryString)
-	var (
-		members []string
-		err     error
-	)
-	for attempt := 1; attempt <= 3; attempt++ {
-		members, err = r.LdapConn.GetQueryMembers(ctx, queryString)
-		if err == nil {
-			return members, nil
-		}
-		log.WithError(err).WithField("attempt", attempt).Warn("error fetching users from LDAP using the query")
-		if attempt == 3 {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(200 * time.Millisecond):
-		}
-	}
-	return nil, err
-}
-
 // fetchQueryMembers runs the LDAP query and, when the query has a manager filter and
 // includeIndirectReports is true, expands each mid-level manager under the query managers
 // by re-running the same filters with that manager replaced. visited tracks UIDs already
@@ -432,6 +343,95 @@ func (r *GroupReconciler) fetchQueryMembers(ctx context.Context, query *usernaut
 	}
 
 	return r.deduplicateMembers(queryMembers), nil
+}
+
+// fetchDirectAndIndirectManagersForManager walks the reporting tree under managerUID using
+// a manager-only filter at each level and returns the combined direct and indirect manager reports.
+func (r *GroupReconciler) fetchDirectAndIndirectManagersForManager(ctx context.Context, managerUID string) ([]string, error) {
+	log := logger.Logger(ctx).WithFields(logrus.Fields{
+		"manager": managerUID,
+	})
+
+	directReports, err := r.fetchQueryMembersForManagers(ctx, managerUID)
+	if err != nil {
+		return nil, err
+	}
+	if len(directReports) == 0 {
+		return []string{}, nil
+	}
+
+	seen := map[string]struct{}{managerUID: {}}
+	allReports := make([]string, 0)
+	queue := make([]string, 0, len(directReports))
+	queue = append(queue, directReports...)
+
+	for len(queue) > 0 {
+		member := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		if _, exists := seen[member]; exists {
+			continue
+		}
+		seen[member] = struct{}{}
+
+		nestedReports, err := r.fetchQueryMembersForManagers(ctx, member)
+		if err != nil {
+			log.WithError(err).WithField("member", member).Error("error fetching nested manager reports")
+			return nil, err
+		}
+
+		isManager := len(nestedReports) > 0
+		if isManager {
+			allReports = append(allReports, member)
+			queue = append(queue, nestedReports...)
+		}
+	}
+
+	return r.deduplicateMembers(allReports), nil
+}
+
+// fetchManagerOnlyQueryMembers builds and runs an LDAP query with only a manager equals filter.
+func (r *GroupReconciler) fetchQueryMembersForManagers(ctx context.Context, managerUID string) ([]string, error) {
+	managerOnlyQuery := &usernautdevv1alpha1.LDAPQuery{
+		Operator: "and",
+		Filters: []usernautdevv1alpha1.LDAPFilter{
+			{
+				Key:      "manager",
+				Criteria: "equals",
+				Value:    managerUID,
+			},
+		},
+	}
+
+	queryString, err := r.LdapConn.BuildLDAPQueryFromSpec(ctx, managerOnlyQuery)
+	if err != nil {
+		return nil, err
+	}
+	return r.getQueryMembersWithRetry(ctx, queryString)
+}
+
+// getQueryMembersWithRetry runs GetQueryMembers with a short retry loop for transient failures.
+func (r *GroupReconciler) getQueryMembersWithRetry(ctx context.Context, queryString string) ([]string, error) {
+	log := logger.Logger(ctx).WithField("query_string", queryString)
+	var (
+		members []string
+		err     error
+	)
+	for attempt := 1; attempt <= 3; attempt++ {
+		members, err = r.LdapConn.GetQueryMembers(ctx, queryString)
+		if err == nil {
+			return members, nil
+		}
+		log.WithError(err).WithField("attempt", attempt).Warn("error fetching users from LDAP using the query")
+		if attempt == 3 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	return nil, fmt.Errorf("fetching LDAP query members after 3 attempts: %w", err)
 }
 
 // replaceManagerInFilters returns a copy of filters where manager filter values listed as
