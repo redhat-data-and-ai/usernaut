@@ -278,9 +278,8 @@ type LDAPFetchResult struct {
 	ActiveUserList         []string // UIDs of active users
 }
 
-// fetchDirectAndIndirectReportsForManager walks the reporting tree under managerUID using
-// a manager-only filter at each level and returns the combined direct and indirect reports.
-// When onlyManagers is true, only people who themselves have at least one report are returned.
+// fetchDirectAndIndirectManagersForManager walks the reporting tree under managerUID using
+// a manager-only filter at each level and returns the combined direct and indirect manager reports.
 func (r *GroupReconciler) fetchDirectAndIndirectManagersForManager(ctx context.Context, managerUID string) ([]string, error) {
 	log := logger.Logger(ctx).WithFields(logrus.Fields{
 		"manager": managerUID,
