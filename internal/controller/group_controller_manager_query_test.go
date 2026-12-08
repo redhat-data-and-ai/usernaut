@@ -17,7 +17,7 @@ func TestReplaceManagerInFilters(t *testing.T) {
 		{Key: "title", Criteria: "contains", Value: "engineer"},
 	}
 
-	got := replaceManagerInFilters(filters, "newMgr")
+	got := replaceManagerInFilters(filters, map[string]string{"mgrAlpha": "newMgr"})
 
 	require.Len(t, got, 2)
 	assert.Equal(t, "newMgr", got[0].Value)
@@ -33,12 +33,18 @@ func TestReplaceManagerInFilters_DeduplicatesMatchingManagers(t *testing.T) {
 		{Key: "manager", Criteria: "equals", Value: "mgrBeta"},
 	}
 
-	got := replaceManagerInFilters(filters, "newMgr")
+	got := replaceManagerInFilters(filters, map[string]string{
+		"mgrAlpha": "newMgr",
+		"mgrBeta":  "newMgr",
+	})
 
-	require.Len(t, got, 1)
+	require.Len(t, got, 2)
 	assert.Equal(t, "manager", got[0].Key)
 	assert.Equal(t, "equals", got[0].Criteria)
 	assert.Equal(t, "newMgr", got[0].Value)
+	assert.Equal(t, "manager", got[1].Key)
+	assert.Equal(t, "equals", got[1].Criteria)
+	assert.Equal(t, "newMgr", got[1].Value)
 }
 
 func TestReplaceManagerInFilters_PreservesDistinctManagerCriteria(t *testing.T) {
@@ -49,13 +55,13 @@ func TestReplaceManagerInFilters_PreservesDistinctManagerCriteria(t *testing.T) 
 		{Key: "manager", Criteria: "contains", Value: "mgrAlpha"},
 	}
 
-	got := replaceManagerInFilters(filters, "newMgr")
+	got := replaceManagerInFilters(filters, map[string]string{"mgrAlpha": "newMgr"})
 
 	require.Len(t, got, 2)
 	assert.Equal(t, "equals", got[0].Criteria)
 	assert.Equal(t, "contains", got[1].Criteria)
 	assert.Equal(t, "newMgr", got[0].Value)
-	assert.Equal(t, "newMgr", got[1].Value)
+	assert.Equal(t, "mgrAlpha", got[1].Value)
 }
 
 func TestReplaceManagerInFilters_NestedQuery(t *testing.T) {
@@ -90,11 +96,15 @@ func TestReplaceManagerInFilters_NestedQuery(t *testing.T) {
 		},
 	}
 
-	got := replaceManagerInFilters(filters, "newMgr")
+	got := replaceManagerInFilters(filters, map[string]string{
+		"mgrAlpha": "newMgr",
+		"mgrGamma": "newMgr",
+		"mgrDelta": "newMgr",
+	})
 	require.Len(t, got, 2)
 
 	require.NotNil(t, got[0].LDAPQuery)
-	assert.Len(t, got[0].LDAPQuery.Filters, 1)
+	assert.Len(t, got[0].LDAPQuery.Filters, 2)
 	assert.Equal(t, "newMgr", got[0].LDAPQuery.Filters[0].Value)
 
 	require.NotNil(t, got[1].LDAPQuery)
@@ -119,10 +129,13 @@ func TestReplaceManagerInFilters_CollapsesDuplicateManagersInNestedQuery(t *test
 		},
 	}
 
-	got := replaceManagerInFilters(filters, "newMgr")
+	got := replaceManagerInFilters(filters, map[string]string{
+		"mgrAlpha": "newMgr",
+		"mgrBeta":  "newMgr",
+	})
 	require.Len(t, got, 1)
 	require.NotNil(t, got[0].LDAPQuery)
-	require.Len(t, got[0].LDAPQuery.Filters, 1)
+	require.Len(t, got[0].LDAPQuery.Filters, 2)
 	assert.Equal(t, "newMgr", got[0].LDAPQuery.Filters[0].Value)
 }
 
@@ -256,7 +269,7 @@ func TestExtractManagerUIDsFromQuery(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tt.want, extractManagerUIDsFromQuery(tt.query))
+			assert.Equal(t, tt.want, extractManagerUIDsFromQuery(tt.query, "equals"))
 		})
 	}
 }

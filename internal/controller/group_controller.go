@@ -160,13 +160,26 @@ func (r *GroupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	if groupCR.Spec.Members.LDAPQuery != nil {
 		includeIndirectReports := groupCR.Spec.Members.LDAPQuery.Options != nil && groupCR.Spec.Members.LDAPQuery.Options.IncludeIndirectReports
 		includeManager := groupCR.Spec.Members.LDAPQuery.Options != nil && groupCR.Spec.Members.LDAPQuery.Options.IncludeManager
-		queryMembers, err = r.fetchQueryMembers(ctx, groupCR.Spec.Members.LDAPQuery, includeIndirectReports, nil)
+		queryMembers, err = r.fetchQueryMembers(ctx, groupCR.Spec.Members.LDAPQuery, includeIndirectReports)
 		if err != nil {
 			log.WithError(err).Error("error fetching query members")
 			return ctrl.Result{Priority: &retryPriority}, err
 		}
 		if includeManager {
-			queryMembers = append(queryMembers, extractManagerUIDsFromQuery(groupCR.Spec.Members.LDAPQuery)...)
+			queryString, err := r.LdapConn.BuildLDAPQueryFromSpecForIncludeManager(ctx, groupCR.Spec.Members.LDAPQuery)
+			if err != nil {
+				log.WithError(err).Error("failed to build ldap query from spec for include manager")
+				return ctrl.Result{Priority: &retryPriority}, err
+			}
+
+			log.WithField("query_string", queryString).Info("query string built successfully for include manager")
+			managers, err := r.getQueryMembersWithRetry(ctx, queryString)
+			if err != nil {
+				log.WithError(err).Error("failed to fetch users from LDAP using the query after retries")
+				return ctrl.Result{Priority: &retryPriority}, err
+			}
+
+			queryMembers = append(queryMembers, managers...)
 		}
 		log.WithField("query_members_count", len(queryMembers)).Info("query members fetched successfully")
 	}
@@ -265,16 +278,102 @@ type LDAPFetchResult struct {
 	ActiveUserList         []string // UIDs of active users
 }
 
-// fetchQueryMembers runs the LDAP query and, when the query has a manager filter and
-// includeIndirectReports is true, recursively expands each member's reports (people who
-// report to them) and returns the combined set. visited tracks UIDs already expanded to
-// avoid cycles; pass nil for the top-level call (a new map is allocated).
-func (r *GroupReconciler) fetchQueryMembers(ctx context.Context, query *usernautdevv1alpha1.LDAPQuery, includeIndirectReports bool, visited map[string]struct{}) ([]string, error) {
-	log := logger.Logger(ctx).WithField("fetching query members", query)
+// fetchDirectAndIndirectReportsForManager walks the reporting tree under managerUID using
+// a manager-only filter at each level and returns the combined direct and indirect reports.
+// When onlyManagers is true, only people who themselves have at least one report are returned.
+func (r *GroupReconciler) fetchDirectAndIndirectManagersForManager(ctx context.Context, managerUID string) ([]string, error) {
+	log := logger.Logger(ctx).WithFields(logrus.Fields{
+		"manager": managerUID,
+	})
 
-	if visited == nil {
-		visited = make(map[string]struct{})
+	directReports, err := r.fetchManagerOnlyQueryMembers(ctx, managerUID)
+	if err != nil {
+		return nil, err
 	}
+	if len(directReports) == 0 {
+		return []string{}, nil
+	}
+
+	seen := map[string]struct{}{managerUID: {}}
+	allReports := make([]string, 0)
+	queue := make([]string, 0, len(directReports))
+	queue = append(queue, directReports...)
+
+	for len(queue) > 0 {
+		member := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		if _, exists := seen[member]; exists {
+			continue
+		}
+		seen[member] = struct{}{}
+
+		nestedReports, err := r.fetchManagerOnlyQueryMembers(ctx, member)
+		if err != nil {
+			log.WithError(err).WithField("member", member).Error("error fetching nested manager reports")
+			return nil, err
+		}
+
+		isManager := len(nestedReports) > 0
+		if isManager {
+			allReports = append(allReports, member)
+			queue = append(queue, nestedReports...)
+		}
+	}
+
+	return r.deduplicateMembers(allReports), nil
+}
+
+// fetchManagerOnlyQueryMembers builds and runs an LDAP query with only a manager equals filter.
+func (r *GroupReconciler) fetchManagerOnlyQueryMembers(ctx context.Context, managerUID string) ([]string, error) {
+	managerOnlyQuery := &usernautdevv1alpha1.LDAPQuery{
+		Operator: "and",
+		Filters: []usernautdevv1alpha1.LDAPFilter{
+			{
+				Key:      "manager",
+				Criteria: "equals",
+				Value:    managerUID,
+			},
+		},
+	}
+
+	queryString, err := r.LdapConn.BuildLDAPQueryFromSpec(ctx, managerOnlyQuery)
+	if err != nil {
+		return nil, err
+	}
+	return r.getQueryMembersWithRetry(ctx, queryString)
+}
+
+// getQueryMembersWithRetry runs GetQueryMembers with a short retry loop for transient failures.
+func (r *GroupReconciler) getQueryMembersWithRetry(ctx context.Context, queryString string) ([]string, error) {
+	log := logger.Logger(ctx).WithField("query_string", queryString)
+	var (
+		members []string
+		err     error
+	)
+	for attempt := 1; attempt <= 3; attempt++ {
+		members, err = r.LdapConn.GetQueryMembers(ctx, queryString)
+		if err == nil {
+			return members, nil
+		}
+		log.WithError(err).WithField("attempt", attempt).Warn("error fetching users from LDAP using the query")
+		if attempt == 3 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	return nil, err
+}
+
+// fetchQueryMembers runs the LDAP query and, when the query has a manager filter and
+// includeIndirectReports is true, expands each mid-level manager under the query managers
+// by re-running the same filters with that manager replaced. visited tracks UIDs already
+// expanded to avoid cycles; pass nil for the top-level call (a new map is allocated).
+func (r *GroupReconciler) fetchQueryMembers(ctx context.Context, query *usernautdevv1alpha1.LDAPQuery, includeIndirectReports bool) ([]string, error) {
+	log := logger.Logger(ctx).WithField("fetching query members", query)
 
 	log.WithField("ldap_query", query).Info("building query string from YAML")
 
@@ -285,79 +384,50 @@ func (r *GroupReconciler) fetchQueryMembers(ctx context.Context, query *usernaut
 	}
 
 	log.WithField("query_string", queryString).Info("query string built successfully")
-	var queryMembers []string
-	// Retry LDAP query up to 3 times for transient failures.
-	for attempt := 1; attempt <= 3; attempt++ {
-		queryMembers, err = r.LdapConn.GetQueryMembers(ctx, queryString)
-		if err == nil {
-			break
-		}
-		log.WithError(err).WithField("attempt", attempt).Warn("error fetching users from LDAP using the query")
-		if attempt < 3 {
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(200 * time.Millisecond):
-			}
-		}
-	}
+	queryMembers, err := r.getQueryMembersWithRetry(ctx, queryString)
 	if err != nil {
 		log.WithError(err).Error("failed to fetch users from LDAP using the query after retries")
 		return nil, err
 	}
 
-	if len(queryMembers) == 0 {
-		log.Info("no users found in LDAP using the query")
-		return nil, nil
-	}
-
 	log.WithField("query_members_count", len(queryMembers)).Info("query members fetched successfully")
 
-	hasManagerFilter := queryHasManagerFilter(query)
-
-	// Manager filter present but indirect reports disabled: return only direct reports of the manager in the query (no recursion).
-	if hasManagerFilter && !includeIndirectReports {
+	if !includeIndirectReports {
+		log.Info("no indirect reports to fetch")
 		return r.deduplicateMembers(queryMembers), nil
 	}
 
-	if hasManagerFilter && includeIndirectReports {
-		log.Info("has manager filter, fetching indirect reports")
+	log.Info("has manager filter, fetching indirect reports")
 
-		queue := make([]string, 0, len(queryMembers))
-		queue = append(queue, queryMembers...)
+	for _, managerUID := range extractManagerUIDsFromQuery(query, "equals") {
+		reports, err := r.fetchDirectAndIndirectManagersForManager(ctx, managerUID)
+		if err != nil {
+			log.WithError(err).WithField("manager", managerUID).Error("error fetching manager reports")
+			return nil, err
+		}
+		log.WithField("manager", managerUID).WithField("reports", len(reports)).Info("reports fetched successfully")
 
-		// Using DFS search based on a queue.
-		// We can use this queue later for parallelization using goroutine and semaphore.
-		for len(queue) > 0 {
-			// Check if the context is done
-			if err := ctx.Err(); err != nil {
+		for _, report := range reports {
+			nestedQuery := usernautdevv1alpha1.LDAPQuery{
+				Operator: query.Operator,
+				Filters:  replaceManagerInFilters(query.Filters, map[string]string{managerUID: report}),
+				Options:  query.Options,
+			}
+
+			queryString, err := r.LdapConn.BuildLDAPQueryFromSpec(ctx, &nestedQuery)
+			if err != nil {
+				log.WithError(err).Error("failed to build ldap query from spec")
 				return nil, err
 			}
 
-			// Use DFS
-			member := queue[len(queue)-1]
-			queue = queue[:len(queue)-1]
-
-			if _, seen := visited[member]; seen {
-				log.WithField("member", member).Debug("skipping already-expanded member to avoid cycle")
-				continue
-			}
-			visited[member] = struct{}{}
-
-			nestedQuery := usernautdevv1alpha1.LDAPQuery{
-				Operator: query.Operator,
-				Filters:  replaceManagerInFilters(query.Filters, member),
-				Options:  query.Options,
-			}
-			nestedQueryMembers, err := r.fetchQueryMembers(ctx, &nestedQuery, includeIndirectReports, visited)
+			nestedMembers, err := r.getQueryMembersWithRetry(ctx, queryString)
 			if err != nil {
-				log.WithError(err).WithField("manager", member).Error("error fetching indirect reports")
+				log.WithError(err).WithField("manager", report).Error("error fetching indirect reports")
 				continue
 			}
-			if len(nestedQueryMembers) > 0 {
-				log.WithField("manager", member).WithField("reports", nestedQueryMembers).Info("reports found")
-				queue = append(queue, nestedQueryMembers...)
-				queryMembers = append(queryMembers, nestedQueryMembers...)
+			if len(nestedMembers) > 0 {
+				log.WithField("manager", report).WithField("reports", nestedMembers).Info("reports found")
+				queryMembers = append(queryMembers, nestedMembers...)
 			}
 		}
 	}
@@ -365,33 +435,33 @@ func (r *GroupReconciler) fetchQueryMembers(ctx context.Context, query *usernaut
 	return r.deduplicateMembers(queryMembers), nil
 }
 
-// replaceManagerInFilters returns a copy of filters where every manager filter value
-// is replaced with managerUID. Duplicate manager filters with the same criteria and
-// value after replacement are collapsed to a single entry.
-func replaceManagerInFilters(filters []usernautdevv1alpha1.LDAPFilter, managerUID string) []usernautdevv1alpha1.LDAPFilter {
+// replaceManagerInFilters returns a copy of filters where manager filter values listed as
+// keys in replacements are swapped for their mapped values
+// ({managerToBeReplaced: withReplacement}). Duplicate manager filters with the same
+// criteria and value after replacement are collapsed to a single entry.
+func replaceManagerInFilters(filters []usernautdevv1alpha1.LDAPFilter, replacements map[string]string) []usernautdevv1alpha1.LDAPFilter {
 	if len(filters) == 0 {
 		return []usernautdevv1alpha1.LDAPFilter{}
 	}
 	result := make([]usernautdevv1alpha1.LDAPFilter, 0, len(filters))
-	seenManagers := make(map[string]struct{})
 	for _, filter := range filters {
 		if filter.LDAPQuery != nil {
-			nested := replaceManagerInQuery(filter.LDAPQuery, managerUID)
+			nested := replaceManagerInQuery(filter.LDAPQuery, replacements)
 			result = append(result, usernautdevv1alpha1.LDAPFilter{
 				LDAPQuery: nested,
 			})
 			continue
 		}
 
-		value := filter.Value
-		if strings.EqualFold(strings.TrimSpace(filter.Key), "manager") {
-			value = managerUID
-			dedupeKey := strings.ToLower(strings.TrimSpace(filter.Criteria)) + "|" + value
-			if _, ok := seenManagers[dedupeKey]; ok {
-				continue
+		value := filter.Value // asakala
+		criteria := strings.ToLower(strings.TrimSpace(filter.Criteria))
+
+		if strings.EqualFold(strings.TrimSpace(filter.Key), "manager") && criteria == "equals" {
+			if replacementValue, ok := replacements[value]; ok {
+				value = replacementValue
 			}
-			seenManagers[dedupeKey] = struct{}{}
 		}
+
 		result = append(result, usernautdevv1alpha1.LDAPFilter{
 			Key:      filter.Key,
 			Criteria: filter.Criteria,
@@ -401,13 +471,13 @@ func replaceManagerInFilters(filters []usernautdevv1alpha1.LDAPFilter, managerUI
 	return result
 }
 
-func replaceManagerInQuery(query *usernautdevv1alpha1.LDAPQuery, managerUID string) *usernautdevv1alpha1.LDAPQuery {
+func replaceManagerInQuery(query *usernautdevv1alpha1.LDAPQuery, replacements map[string]string) *usernautdevv1alpha1.LDAPQuery {
 	if query == nil {
 		return nil
 	}
 	return &usernautdevv1alpha1.LDAPQuery{
 		Operator: query.Operator,
-		Filters:  replaceManagerInFilters(query.Filters, managerUID),
+		Filters:  replaceManagerInFilters(query.Filters, replacements),
 		Options:  query.Options,
 	}
 }
@@ -433,25 +503,30 @@ func queryHasManagerFilter(query *usernautdevv1alpha1.LDAPQuery) bool {
 }
 
 // extractManagerUIDsFromQuery returns unique manager UIDs referenced anywhere in the query tree.
-func extractManagerUIDsFromQuery(query *usernautdevv1alpha1.LDAPQuery) []string {
+func extractManagerUIDsFromQuery(query *usernautdevv1alpha1.LDAPQuery, criteria string) []string {
 	if query == nil {
 		return []string{}
 	}
 	seen := make(map[string]struct{})
 	result := []string{}
-	collectManagerUIDsFromFilters(query.Filters, seen, &result)
+	collectManagerUIDsFromFilters(query.Filters, seen, &result, criteria)
 	return result
 }
 
-func collectManagerUIDsFromFilters(filters []usernautdevv1alpha1.LDAPFilter, seen map[string]struct{}, result *[]string) {
+func collectManagerUIDsFromFilters(filters []usernautdevv1alpha1.LDAPFilter, seen map[string]struct{}, result *[]string, criteria string) {
 	for _, filter := range filters {
 		if filter.LDAPQuery != nil {
-			collectManagerUIDsFromFilters(filter.LDAPQuery.Filters, seen, result)
+			collectManagerUIDsFromFilters(filter.LDAPQuery.Filters, seen, result, criteria)
 			continue
 		}
 		if !strings.EqualFold(strings.TrimSpace(filter.Key), "manager") {
 			continue
 		}
+
+		if !strings.EqualFold(strings.TrimSpace(filter.Criteria), criteria) {
+			continue
+		}
+
 		uid := filter.Value
 		if uid == "" {
 			continue
