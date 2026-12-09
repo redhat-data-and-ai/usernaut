@@ -223,6 +223,7 @@ func (r *GroupReconciler) resolveMembers(
 	if groupCR.Spec.Members.LDAPQuery != nil {
 		includeIndirectReports := groupCR.Spec.Members.LDAPQuery.Options != nil && groupCR.Spec.Members.LDAPQuery.Options.IncludeIndirectReports
 		includeManager := groupCR.Spec.Members.LDAPQuery.Options != nil && groupCR.Spec.Members.LDAPQuery.Options.IncludeManager
+		var err error
 		queryMembers, err = r.fetchQueryMembers(ctx, groupCR.Spec.Members.LDAPQuery, includeIndirectReports)
 		if err != nil {
 			log.WithError(err).Error("error fetching query members")
@@ -232,14 +233,14 @@ func (r *GroupReconciler) resolveMembers(
 			queryString, err := r.LdapConn.BuildLDAPQueryFromSpecForIncludeManager(ctx, groupCR.Spec.Members.LDAPQuery)
 			if err != nil {
 				log.WithError(err).Error("failed to build ldap query from spec for include manager")
-				return ctrl.Result{Priority: &retryPriority}, err
+				return nil, ctrl.Result{Priority: &retryPriority}, err
 			}
 
 			log.WithField("query_string", queryString).Info("query string built successfully for include manager")
 			managers, err := r.getQueryMembersWithRetry(ctx, queryString)
 			if err != nil {
 				log.WithError(err).Error("failed to fetch users from LDAP using the query after retries")
-				return ctrl.Result{Priority: &retryPriority}, err
+				return nil, ctrl.Result{Priority: &retryPriority}, err
 			}
 
 			queryMembers = append(queryMembers, managers...)
