@@ -168,3 +168,95 @@ func buildSimpleFilter(filter v1alpha1.LDAPFilter, baseUserDN string) (string, e
 		return "", fmt.Errorf("unsupported filter operator %q", op)
 	}
 }
+
+func (l *LDAPConn) BuildLDAPQueryFromSpecForIncludeManager(
+	ctx context.Context,
+	query *v1alpha1.LDAPQuery,
+) (string, error) {
+	log := logger.Logger(ctx).WithField("build_ldap_query_for_include_manager", "spec")
+	log.WithField("query", query).Info("building LDAP query from spec for include manager")
+
+	if query == nil {
+		return "", errors.New("ldap query is nil")
+	}
+	return buildQueryFromSpecForIncludeManager(query, 1)
+}
+
+func buildQueryFromSpecForIncludeManager(query *v1alpha1.LDAPQuery, depth int) (string, error) {
+	if depth > v1alpha1.MaxLDAPQueryDepth {
+		return "", fmt.Errorf("ldap query nesting exceeds maximum depth of %d", v1alpha1.MaxLDAPQueryDepth)
+	}
+	if len(query.Filters) == 0 {
+		return "", errors.New("filters are empty")
+	}
+
+	parts := make([]string, 0, len(query.Filters))
+	for i, filter := range query.Filters {
+		part, err := buildFilterItemForIncludeManager(filter, depth)
+		if err != nil {
+			return "", fmt.Errorf("filters[%d]: %w", i, err)
+		}
+		parts = append(parts, part)
+	}
+
+	op := strings.ToLower(strings.TrimSpace(query.Operator))
+	switch op {
+	case "and":
+		return "(&" + strings.Join(parts, "") + ")", nil
+	case "or":
+		return "(|" + strings.Join(parts, "") + ")", nil
+	default:
+		return "", fmt.Errorf("unsupported operator %q", query.Operator)
+	}
+}
+
+func buildFilterItemForIncludeManager(filter v1alpha1.LDAPFilter, depth int) (string, error) {
+	hasSimple := filter.Key != "" || filter.Criteria != "" || filter.Value != ""
+	hasNested := filter.LDAPQuery != nil
+
+	if hasSimple && hasNested {
+		return "", errors.New("filter item cannot have both key/criteria/value and ldap_query")
+	}
+
+	if hasNested {
+		return buildQueryFromSpecForIncludeManager(filter.LDAPQuery, depth+1)
+	}
+	return buildSimpleFilterForIncludeManager(filter)
+}
+
+func buildSimpleFilterForIncludeManager(filter v1alpha1.LDAPFilter) (string, error) {
+	op := strings.ToLower(strings.TrimSpace(filter.Criteria))
+
+	key := strings.TrimSpace(filter.Key)
+	if key == "" {
+		return "", errors.New("filter key is empty")
+	}
+
+	value := ldap.EscapeFilter(strings.TrimSpace(filter.Value))
+	if value == "" {
+		return "", errors.New("filter value is empty")
+	}
+
+	if op == "contains" {
+		value = "*" + value + "*"
+	}
+
+	if strings.EqualFold(key, "manager") && !strings.EqualFold(op, "equals") {
+		value = "uid=" + value
+	}
+
+	if strings.EqualFold(key, "manager") && strings.EqualFold(op, "equals") {
+		key = "uid"
+	}
+
+	switch op {
+	case "equals":
+		return "(" + key + "=" + value + ")", nil
+	case "not":
+		return "(!(" + key + "=" + value + "))", nil
+	case "contains":
+		return "(" + key + "=" + value + ")", nil
+	default:
+		return "", fmt.Errorf("unsupported filter operator %q", op)
+	}
+}
