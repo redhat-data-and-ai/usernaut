@@ -64,6 +64,10 @@ cache:
     database: 0
     username: ""
     password: ""
+    tls:
+      enabled: false
+      # Optional PEM bundle to trust instead of the system CA certificates.
+      # caFile: "/path/to/redis-ca.pem"
 
 httpClient:
   connectionPoolConfig:
