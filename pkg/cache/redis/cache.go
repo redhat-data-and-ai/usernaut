@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -83,18 +84,26 @@ func NewCache(config *Config) (*RedisCache, error) {
 		return nil, fmt.Errorf("failed to instrument redis metrics: %w", err)
 	}
 
-	rc := RedisCache{
-		client: redisClient,
-	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := rc.client.Ping(ctx).Err(); err != nil {
-		_ = redisClient.Close()
-		return nil, fmt.Errorf("ping failed: %w", err)
+
+	return newCache(ctx, redisClient)
+}
+
+func newCache(ctx context.Context, client redis.UniversalClient) (*RedisCache, error) {
+	rc := &RedisCache{
+		client: client,
 	}
 
-	return &rc, nil
+	if err := rc.client.Ping(ctx).Err(); err != nil {
+		pingErr := fmt.Errorf("ping failed: %w", err)
+		if closeErr := rc.client.Close(); closeErr != nil {
+			return nil, errors.Join(pingErr, fmt.Errorf("failed to close redis client: %w", closeErr))
+		}
+		return nil, pingErr
+	}
+
+	return rc, nil
 }
 
 func getDefaultConfig() *Config {

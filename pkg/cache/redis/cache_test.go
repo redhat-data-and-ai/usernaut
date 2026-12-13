@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -193,4 +195,58 @@ func TestRedisCacheGetByPattern(t *testing.T) {
 	values, err = cache.GetByPattern(context.Background(), "nonexistent:*")
 	assert.Nil(t, err)
 	assert.Equal(t, 0, len(values))
+}
+
+type stubRedisClient struct {
+	redis.UniversalClient
+	pingErr    error
+	closeErr   error
+	closeCalls int
+}
+
+func (s *stubRedisClient) Ping(_ context.Context) *redis.StatusCmd {
+	return redis.NewStatusResult("", s.pingErr)
+}
+
+func (s *stubRedisClient) Close() error {
+	s.closeCalls++
+	return s.closeErr
+}
+
+func TestNewCachePingFailureCleanup(t *testing.T) {
+	t.Run("ping succeeds", func(t *testing.T) {
+		stub := &stubRedisClient{}
+		cache, err := newCache(t.Context(), stub)
+		require.NoError(t, err)
+		require.NotNil(t, cache)
+		assert.Equal(t, 0, stub.closeCalls)
+	})
+
+	t.Run("ping fails and close succeeds", func(t *testing.T) {
+		pingErr := errors.New("connection refused")
+		stub := &stubRedisClient{pingErr: pingErr}
+
+		cache, err := newCache(t.Context(), stub)
+		assert.Nil(t, cache)
+		require.Error(t, err)
+		assert.Equal(t, 1, stub.closeCalls)
+		assert.ErrorIs(t, err, pingErr)
+		assert.ErrorContains(t, err, "ping failed")
+		assert.NotContains(t, err.Error(), "close")
+	})
+
+	t.Run("ping fails and close fails", func(t *testing.T) {
+		pingErr := errors.New("connection refused")
+		closeErr := errors.New("close broken")
+		stub := &stubRedisClient{pingErr: pingErr, closeErr: closeErr}
+
+		cache, err := newCache(t.Context(), stub)
+		assert.Nil(t, cache)
+		require.Error(t, err)
+		assert.Equal(t, 1, stub.closeCalls)
+		assert.ErrorIs(t, err, pingErr)
+		assert.ErrorIs(t, err, closeErr)
+		assert.ErrorContains(t, err, "ping failed")
+		assert.ErrorContains(t, err, "failed to close redis client")
+	})
 }
