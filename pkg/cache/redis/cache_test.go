@@ -2,11 +2,22 @@ package redis
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNewRedisInstanceWithInvalidConfig(t *testing.T) {
@@ -50,6 +61,88 @@ func TestNewRedisInstance_SetGet(t *testing.T) {
 	val, err = cache.Get(context.Background(), "test-key")
 	assert.NotNil(t, err)
 	assert.Equal(t, "", val)
+}
+
+func TestNewCacheTLS(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	require.NoError(t, err)
+	caFile := filepath.Join(t.TempDir(), "redis.pem")
+	require.NoError(t, os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600))
+
+	srv, err := miniredis.RunTLS(&tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+		MinVersion:   tls.VersionTLS12,
+	})
+	require.NoError(t, err)
+	defer srv.Close()
+	srv.RequireUserAuth("cache", "test-password")
+	config := Config{
+		Host:     srv.Host(),
+		Port:     srv.Port(),
+		Username: "cache",
+		Password: "test-password",
+		Database: 2,
+		TLS:      &TLSConfig{Enabled: true, CAFile: caFile},
+	}
+
+	t.Run("trusted certificate", func(t *testing.T) {
+		cache, err := NewCache(&config)
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, cache.Disconnect()) }()
+
+		require.NoError(t, cache.Set(t.Context(), "key", "value", time.Minute))
+		value, err := cache.Get(t.Context(), "key")
+		require.NoError(t, err)
+		assert.Equal(t, "value", value)
+		assert.True(t, srv.DB(2).Exists("key"))
+	})
+
+	t.Run("untrusted certificate", func(t *testing.T) {
+		cfg := config
+		cfg.TLS = &TLSConfig{Enabled: true}
+		cache, err := NewCache(&cfg)
+		assert.ErrorAs(t, err, new(*tls.CertificateVerificationError))
+		assert.Nil(t, cache)
+	})
+}
+
+func TestNewCacheInvalidCAFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ca.pem")
+	config := &Config{TLS: &TLSConfig{Enabled: true, CAFile: path}}
+	cache, err := NewCache(config)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	assert.Nil(t, cache)
+
+	require.NoError(t, os.WriteFile(path, []byte("invalid certificate"), 0600))
+	cache, err = NewCache(config)
+	assert.ErrorContains(t, err, "no valid PEM certificates")
+	assert.Nil(t, cache)
+}
+
+func TestNewCacheTLSWithPlaintextServer(t *testing.T) {
+	srv := miniredis.RunT(t)
+	config := &Config{
+		Host: srv.Host(),
+		Port: srv.Port(),
+		TLS:  &TLSConfig{Enabled: true},
+	}
+	cache, err := NewCache(config)
+	assert.ErrorContains(t, err, "ping failed")
+	assert.Nil(t, cache)
+
+	config.TLS = &TLSConfig{Enabled: false, CAFile: "unused.pem"}
+	cache, err = NewCache(config)
+	require.NoError(t, err)
+	assert.NoError(t, cache.Disconnect())
 }
 
 func TestRedisCacheGetByPattern(t *testing.T) {
