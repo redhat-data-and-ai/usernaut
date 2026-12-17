@@ -46,6 +46,11 @@ spec:
           spec:
             description: GroupSpec defines the desired state of Group
             properties:
+              approvers:
+                description: Approvers lists LDAP UIDs responsible for this Group.
+                items:
+                  type: string
+                type: array
               backends:
                 items:
                   properties:
