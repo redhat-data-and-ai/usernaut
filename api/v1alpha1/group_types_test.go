@@ -28,3 +28,23 @@ func TestGroupUpdateValidationFailed(t *testing.T) {
 		t.Fatalf("unexpected message: %q", condition.Message)
 	}
 }
+
+// TestGroupSpecApproversDeepCopy verifies that approver values are preserved
+// and independently stored when a Group is deep copied.
+func TestGroupSpecApproversDeepCopy(t *testing.T) {
+	group := &Group{
+		Spec: GroupSpec{
+			Approvers: []string{"ewright", "amickel"},
+		},
+	}
+
+	copiedGroup := group.DeepCopy()
+	if len(copiedGroup.Spec.Approvers) != 2 || copiedGroup.Spec.Approvers[0] != "ewright" || copiedGroup.Spec.Approvers[1] != "amickel" {
+		t.Fatalf("unexpected approvers in copied group: %#v", copiedGroup.Spec.Approvers)
+	}
+
+	group.Spec.Approvers[0] = "changed"
+	if copiedGroup.Spec.Approvers[0] != "ewright" {
+		t.Fatalf("expected copied approvers to be independent, got %#v", copiedGroup.Spec.Approvers)
+	}
+}

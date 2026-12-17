@@ -88,6 +88,8 @@ Welcome to Usernaut! This guide provides a comprehensive overview of the project
 │  │   (v1alpha1)    │         │                                           │  │
 │  │                 │         │  1. Fetch unique members (recursive)      │  │
 │  │  - group_name   │         │  2. Acquire cache lock                    │  │
+│  │  - approvers    │         │                                           │  │
+│  │    (optional)   │         │                                           │  │
 │  │  - members      │         │  3. Fetch LDAP data for each user         │  │
 │  │    (users,      │         │  4. Process each backend:                 │  │
 │  │     groups,     │         │     - Create/get team                     │  │
@@ -154,7 +156,7 @@ flowchart TB
         direction TB
 
         subgraph CRD["Custom Resources"]
-            GroupCR["📋 Group CR<br/><i>- group_name</i><br/><i>- members (users, groups, ldap_query)</i><br/><i>- backends</i>"]
+            GroupCR["📋 Group CR<br/><i>- group_name</i><br/><i>- approvers (optional LDAP UIDs)</i><br/><i>- members (users, groups, ldap_query)</i><br/><i>- backends</i>"]
         end
 
         subgraph Controllers["Usernaut Controllers"]
@@ -257,6 +259,9 @@ metadata:
   namespace: usernaut
 spec:
   group_name: "dataverse-platform-team" # group name should match CR name
+  approvers: # Optional LDAP UIDs responsible for this Group
+    - "jsmith"
+    - "mjohnson"
   members:
     users: # Direct user members (LDAP usernames)
       - "jsmith"
@@ -304,7 +309,7 @@ status:
 
 | Type          | Description                                                                 |
 | ------------- | --------------------------------------------------------------------------- |
-| `GroupSpec`   | Desired state: group name, members, target backends                         |
+| `GroupSpec`   | Desired state: group name, optional approver LDAP UIDs, members, target backends |
 | `GroupStatus` | Observed state: reconciled users, conditions, backend statuses             |
 | `Members`     | `users` (direct), `groups` (nested), `ldap_query` (optional) |
 | `LDAPQuery`   | `options` (optional), `operator` (`and` or `or`) and `filters` (array of LDAPFilter)              |
