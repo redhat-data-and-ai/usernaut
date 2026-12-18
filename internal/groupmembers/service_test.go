@@ -5,10 +5,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	usernautdevv1alpha1 "github.com/redhat-data-and-ai/usernaut/api/v1alpha1"
+	"github.com/redhat-data-and-ai/usernaut/internal/groupmembers/mocks"
 	"github.com/redhat-data-and-ai/usernaut/pkg/clients/ldap/types"
 )
 
@@ -402,7 +404,7 @@ func TestQueryHasIndirectReports(t *testing.T) {
 			want: false,
 		},
 		{
-			name: "manager contains uses root include_indirect_reports fallback",
+			name: "manager contains does not use root include_indirect_reports fallback",
 			query: &usernautdevv1alpha1.LDAPQuery{
 				Operator: "and",
 				Options:  &usernautdevv1alpha1.LDAPQueryOptions{IncludeIndirectReports: true},
@@ -410,7 +412,8 @@ func TestQueryHasIndirectReports(t *testing.T) {
 					{Key: "manager", Criteria: "contains", Value: "mgr"},
 				},
 			},
-			want: true,
+			// IR (and filter options) are equals-only, matching CRD validation.
+			want: false,
 		},
 	}
 
@@ -541,7 +544,7 @@ func TestBackwardCompatibleRootQueryOptionsCompat(t *testing.T) {
 	require.Len(t, got, 1)
 	assert.Equal(t, "alice", got[0].Value)
 
-	service := New(&orgLDAPStub{
+	service := newServiceWithOrgLDAP(t, orgLDAPData{
 		reports: map[string][]string{
 			"pbhattac": {"alice", "bob"},
 			"alice":    {"carol"},
@@ -552,50 +555,96 @@ func TestBackwardCompatibleRootQueryOptionsCompat(t *testing.T) {
 	assert.ElementsMatch(t, []string{"alice", "bob", "carol", "pbhattac"}, members.UIDs())
 }
 
-type orgLDAPStub struct {
-	reports map[string][]string
-	// matchingReports is used when the query has non-manager constraints
-	// (e.g. geo=APAC). Nil means every report matches those constraints.
-	matchingReports map[string][]string
+// orgLDAPData is fixture data for MockClient DoAndReturn handlers that simulate
+// an org tree for IR / Members tests.
+type orgLDAPData struct {
+	reports         map[string][]string
+	matchingReports map[string][]string // used when the query has non-manager constraints
 	managers        map[string]string
-	bulkMissingUID  map[string]struct{} // UIDs omitted from GetBulkUserLDAPData
+	bulkMissingUID  map[string]struct{}
 }
 
-func (s *orgLDAPStub) BuildLDAPQueryString(_ context.Context, query *usernautdevv1alpha1.LDAPQuery) (string, error) {
-	uid := managerUIDFromQuery(query)
-	if queryHasNonManagerConstraint(query) {
-		return "mgr:" + uid + "|constrained", nil
-	}
-	return "mgr:" + uid, nil
-}
+func newServiceWithOrgLDAP(t *testing.T, data orgLDAPData) *Service {
+	t.Helper()
+	ctrl := gomock.NewController(t)
+	client := mocks.NewMockClient(ctrl)
 
-func (s *orgLDAPStub) BuildLDAPQueryStringForIncludeManager(_ context.Context, query *usernautdevv1alpha1.LDAPQuery) (string, error) {
-	return "uid:" + managerUIDFromQuery(query), nil
-}
+	client.EXPECT().BuildLDAPQueryString(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, query *usernautdevv1alpha1.LDAPQuery) (string, error) {
+			uid := managerUIDFromQuery(query)
+			if queryHasNonManagerConstraint(query) {
+				return "mgr:" + uid + "|constrained", nil
+			}
+			return "mgr:" + uid, nil
+		},
+	).AnyTimes()
 
-func (s *orgLDAPStub) GetQueryMembers(_ context.Context, query string) (types.QueryMembers, error) {
-	constrained := strings.HasSuffix(query, "|constrained")
-	uid := strings.TrimSuffix(strings.TrimPrefix(query, "mgr:"), "|constrained")
+	client.EXPECT().BuildLDAPQueryStringForIncludeManager(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, query *usernautdevv1alpha1.LDAPQuery) (string, error) {
+			return "uid:" + managerUIDFromQuery(query), nil
+		},
+	).AnyTimes()
 
-	var members []string
-	var ok bool
-	if constrained && s.matchingReports != nil {
-		members, ok = s.matchingReports[uid]
-	} else {
-		members, ok = s.reports[uid]
-	}
-	if !ok {
-		return types.QueryMembers{}, nil
-	}
-	result := make(types.QueryMembers, 0, len(members))
-	for _, member := range members {
-		qm := types.QueryMember{UID: member}
-		if mgr, ok := s.managers[member]; ok {
-			qm.Manager = mgr
-		}
-		result = append(result, qm)
-	}
-	return result, nil
+	client.EXPECT().GetQueryMembers(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, query string) (types.QueryMembers, error) {
+			if strings.HasPrefix(query, "uid:") {
+				uid := strings.TrimPrefix(query, "uid:")
+				if uid == "" {
+					return types.QueryMembers{}, nil
+				}
+				if _, skip := data.bulkMissingUID[uid]; skip {
+					return types.QueryMembers{}, nil
+				}
+				qm := types.QueryMember{UID: uid}
+				if mgr, ok := data.managers[uid]; ok {
+					qm.Manager = mgr
+				}
+				return types.QueryMembers{qm}, nil
+			}
+
+			constrained := strings.HasSuffix(query, "|constrained")
+			uid := strings.TrimSuffix(strings.TrimPrefix(query, "mgr:"), "|constrained")
+
+			var members []string
+			var ok bool
+			if constrained && data.matchingReports != nil {
+				members, ok = data.matchingReports[uid]
+			} else {
+				members, ok = data.reports[uid]
+			}
+			if !ok {
+				return types.QueryMembers{}, nil
+			}
+			result := make(types.QueryMembers, 0, len(members))
+			for _, member := range members {
+				qm := types.QueryMember{UID: member}
+				if mgr, ok := data.managers[member]; ok {
+					qm.Manager = mgr
+				}
+				result = append(result, qm)
+			}
+			return result, nil
+		},
+	).AnyTimes()
+
+	client.EXPECT().GetBulkUserLDAPData(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, userIDs []string) (map[string]map[string]interface{}, error) {
+			result := make(map[string]map[string]interface{}, len(userIDs))
+			for _, uid := range userIDs {
+				if _, skip := data.bulkMissingUID[uid]; skip {
+					continue
+				}
+				userData := map[string]interface{}{"uid": uid}
+				if mgr, ok := data.managers[uid]; ok {
+					userData["manager"] = mgr
+				}
+				result[uid] = userData
+			}
+			return result, nil
+		},
+	).AnyTimes()
+
+	return New(client)
 }
 
 func queryHasNonManagerConstraint(query *usernautdevv1alpha1.LDAPQuery) bool {
@@ -618,21 +667,6 @@ func filtersHaveNonManagerConstraint(filters []usernautdevv1alpha1.LDAPFilter) b
 		}
 	}
 	return false
-}
-
-func (s *orgLDAPStub) GetBulkUserLDAPData(_ context.Context, userIDs []string) (map[string]map[string]interface{}, error) {
-	result := make(map[string]map[string]interface{}, len(userIDs))
-	for _, uid := range userIDs {
-		if _, skip := s.bulkMissingUID[uid]; skip {
-			continue
-		}
-		userData := map[string]interface{}{"uid": uid}
-		if mgr, ok := s.managers[uid]; ok {
-			userData["manager"] = mgr
-		}
-		result[uid] = userData
-	}
-	return result, nil
 }
 
 func managerUIDFromQuery(query *usernautdevv1alpha1.LDAPQuery) string {
@@ -672,7 +706,7 @@ func testOrgQuery(opts *usernautdevv1alpha1.LDAPFilterOptions) *usernautdevv1alp
 func TestMembers_IRFindsReportsThroughNonMatchingIntermediate(t *testing.T) {
 	t.Parallel()
 
-	service := New(&orgLDAPStub{
+	service := newServiceWithOrgLDAP(t, orgLDAPData{
 		reports: map[string][]string{
 			"alice": {"bob", "dana"}, // bob is a manager; dana is an IC
 			"bob":   {"carol"},
@@ -701,7 +735,7 @@ func TestMembers_IRFindsReportsThroughNonMatchingIntermediate(t *testing.T) {
 func TestMembers_IncludeOnlyManagers(t *testing.T) {
 	t.Parallel()
 
-	service := New(&orgLDAPStub{
+	service := newServiceWithOrgLDAP(t, orgLDAPData{
 		reports: map[string][]string{
 			"pbhattac": {"alice", "bob"},
 			"alice":    {"carol", "dave"},
@@ -729,7 +763,7 @@ func TestMembers_IncludeOnlyManagers(t *testing.T) {
 func TestMembers_IncludeOnlyManagersWithoutIR(t *testing.T) {
 	t.Parallel()
 
-	service := New(&orgLDAPStub{
+	service := newServiceWithOrgLDAP(t, orgLDAPData{
 		reports: map[string][]string{
 			"pbhattac": {"alice", "bob"},
 			"alice":    {"carol", "dave"},
@@ -753,7 +787,7 @@ func TestMembers_IncludeOnlyManagersWithoutIR(t *testing.T) {
 func TestMembers_InheritedOnlyManagersExcludesFilterManager(t *testing.T) {
 	t.Parallel()
 
-	service := New(&orgLDAPStub{
+	service := newServiceWithOrgLDAP(t, orgLDAPData{
 		reports: map[string][]string{
 			"pbhattac": {"alice", "bob"},
 			"alice":    {"carol", "dave"},
@@ -779,7 +813,7 @@ func TestMembers_InheritedOnlyManagersExcludesFilterManager(t *testing.T) {
 func TestMembers_RootOptionsFallback(t *testing.T) {
 	t.Parallel()
 
-	service := New(&orgLDAPStub{
+	service := newServiceWithOrgLDAP(t, orgLDAPData{
 		reports: map[string][]string{
 			"pbhattac": {"alice", "bob"},
 			"alice":    {"carol", "dave"},
@@ -807,7 +841,7 @@ func TestMembers_RootOptionsFallback(t *testing.T) {
 func TestMembers_IncludeOnlyManagersOfResult(t *testing.T) {
 	t.Parallel()
 
-	service := New(&orgLDAPStub{
+	service := newServiceWithOrgLDAP(t, orgLDAPData{
 		reports: map[string][]string{
 			"pbhattac": {"alice", "bob"},
 		},
@@ -833,7 +867,7 @@ func TestMembers_IncludeOnlyManagersOfResult(t *testing.T) {
 func TestMembers_IncludeManagersOfResult(t *testing.T) {
 	t.Parallel()
 
-	service := New(&orgLDAPStub{
+	service := newServiceWithOrgLDAP(t, orgLDAPData{
 		reports: map[string][]string{
 			"pbhattac": {"alice", "bob"},
 		},
@@ -859,7 +893,7 @@ func TestMembers_IncludeManagersOfResult(t *testing.T) {
 func TestFetchUsersByUID_DropsUsersAbsentFromBulk(t *testing.T) {
 	t.Parallel()
 
-	service := New(&orgLDAPStub{
+	service := newServiceWithOrgLDAP(t, orgLDAPData{
 		managers: map[string]string{
 			"alice": "uid=pbhattac,ou=users,dc=redhat,dc=com",
 		},
