@@ -25,7 +25,7 @@ import (
 	"github.com/golang/mock/gomock"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -33,10 +33,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	usernautdevv1alpha1 "github.com/redhat-data-and-ai/usernaut/api/v1alpha1"
-	"github.com/redhat-data-and-ai/usernaut/internal/controller/mocks"
+	"github.com/redhat-data-and-ai/usernaut/internal/groupmembers"
 	"github.com/redhat-data-and-ai/usernaut/pkg/cache"
 	"github.com/redhat-data-and-ai/usernaut/pkg/cache/inmemory"
 	"github.com/redhat-data-and-ai/usernaut/pkg/clients/ldap"
+	"github.com/redhat-data-and-ai/usernaut/pkg/clients/ldap/mocks"
 	"github.com/redhat-data-and-ai/usernaut/pkg/common/constants"
 	"github.com/redhat-data-and-ai/usernaut/pkg/config"
 	"github.com/redhat-data-and-ai/usernaut/pkg/store"
@@ -94,12 +95,13 @@ var _ = Describe("Group Controller", func() {
 		ldapClient := mocks.NewMockLDAPClient(ctrl)
 
 		return &GroupReconciler{
-			Client:     k8sClient,
-			Scheme:     k8sClient.Scheme(),
-			AppConfig:  appConfig,
-			Store:      store.New(Cache),
-			LdapConn:   ldapClient,
-			CacheMutex: &sync.RWMutex{},
+			Client:       k8sClient,
+			Scheme:       k8sClient.Scheme(),
+			AppConfig:    appConfig,
+			Store:        store.New(Cache),
+			LdapConn:     ldapClient,
+			QueryMembers: groupmembers.New(ldapClient),
+			CacheMutex:   &sync.RWMutex{},
 		}, ldapClient
 	}
 
@@ -192,7 +194,7 @@ var _ = Describe("Group Controller", func() {
 		BeforeEach(func() {
 			By("creating the custom resource for the Kind Group")
 			err := k8sClient.Get(ctx, typeNamespacedName, group)
-			if err != nil && errors.IsNotFound(err) {
+			if err != nil && apierrors.IsNotFound(err) {
 				resource := &usernautdevv1alpha1.Group{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      resourceName,
@@ -454,7 +456,7 @@ var _ = Describe("Group Controller", func() {
 
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, nn, &usernautdevv1alpha1.Group{})
-				return errors.IsNotFound(err)
+				return apierrors.IsNotFound(err)
 			}).Should(BeTrue())
 		})
 
@@ -481,7 +483,7 @@ var _ = Describe("Group Controller", func() {
 
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, nn, &usernautdevv1alpha1.Group{})
-				return errors.IsNotFound(err)
+				return apierrors.IsNotFound(err)
 			}).Should(BeTrue())
 		})
 
@@ -542,7 +544,7 @@ var _ = Describe("Group Controller", func() {
 
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, nn, &usernautdevv1alpha1.Group{})
-				return errors.IsNotFound(err)
+				return apierrors.IsNotFound(err)
 			}).Should(BeTrue())
 		})
 	})
