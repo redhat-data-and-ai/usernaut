@@ -7,20 +7,12 @@ import (
 	"github.com/redhat-data-and-ai/usernaut/pkg/clients/ldap/types"
 )
 
-// replaceManagerInFilters rewrites IR-enabled manager filters to toUID.
+// replaceManagerInFiltersFrom rewrites IR-enabled manager filters to toUID.
 // When fromUID is empty, every IR-enabled manager filter is rewritten.
 // When fromUID is set, only IR-enabled manager filters whose value equals fromUID
 // are rewritten (main-style per-root-manager expansion).
 // Other filters are left unchanged. Duplicate rewritten manager filters with the
 // same criteria and value are collapsed.
-func replaceManagerInFilters(
-	filters []v1alpha1.LDAPFilter,
-	toUID string,
-	inherited *v1alpha1.LDAPQueryOptions,
-) []v1alpha1.LDAPFilter {
-	return replaceManagerInFiltersFrom(filters, "", toUID, inherited)
-}
-
 func replaceManagerInFiltersFrom(
 	filters []v1alpha1.LDAPFilter,
 	fromUID, toUID string,

@@ -30,7 +30,7 @@ func TestReplaceManagerInFilters(t *testing.T) {
 		{Key: "title", Criteria: "contains", Value: "engineer"},
 	}
 
-	got := replaceManagerInFilters(filters, "newMgr", nil)
+	got := replaceManagerInFiltersFrom(filters, "", "newMgr", nil)
 
 	require.Len(t, got, 2)
 	assert.Equal(t, "newMgr", got[0].Value)
@@ -49,7 +49,7 @@ func TestReplaceManagerInFilters_LeavesManagerWithoutIndirectReports(t *testing.
 		{Key: "title", Criteria: "contains", Value: "engineer"},
 	}
 
-	got := replaceManagerInFilters(filters, "newMgr", nil)
+	got := replaceManagerInFiltersFrom(filters, "", "newMgr", nil)
 
 	require.Len(t, got, 3)
 	assert.Equal(t, "mgrAlpha", got[0].Value)
@@ -85,7 +85,7 @@ func TestReplaceManagerInFilters_RootOptionsFallback(t *testing.T) {
 		{Key: "title", Criteria: "contains", Value: "engineer"},
 	}
 
-	got := replaceManagerInFilters(filters, "newMgr", &usernautdevv1alpha1.LDAPQueryOptions{IncludeIndirectReports: true})
+	got := replaceManagerInFiltersFrom(filters, "", "newMgr", &usernautdevv1alpha1.LDAPQueryOptions{IncludeIndirectReports: true})
 
 	require.Len(t, got, 2)
 	assert.Equal(t, "newMgr", got[0].Value)
@@ -128,7 +128,7 @@ func TestReplaceManagerInFilters_RootIRDoesNotRewriteNestedManager(t *testing.T)
 		},
 	}
 
-	got := replaceManagerInFilters(filters, "newMgr", &usernautdevv1alpha1.LDAPQueryOptions{IncludeIndirectReports: true})
+	got := replaceManagerInFiltersFrom(filters, "", "newMgr", &usernautdevv1alpha1.LDAPQueryOptions{IncludeIndirectReports: true})
 
 	require.Len(t, got, 1)
 	require.NotNil(t, got[0].LDAPQuery)
@@ -144,7 +144,7 @@ func TestReplaceManagerInFilters_DeduplicatesMatchingManagers(t *testing.T) {
 		{Key: "manager", Criteria: "equals", Value: "mgrBeta", Options: irOptions()},
 	}
 
-	got := replaceManagerInFilters(filters, "newMgr", nil)
+	got := replaceManagerInFiltersFrom(filters, "", "newMgr", nil)
 
 	require.Len(t, got, 1)
 	assert.Equal(t, "manager", got[0].Key)
@@ -161,7 +161,7 @@ func TestReplaceManagerInFilters_PreservesDistinctManagerCriteria(t *testing.T) 
 		{Key: "manager", Criteria: "contains", Value: "mgrAlpha"},
 	}
 
-	got := replaceManagerInFilters(filters, "newMgr", nil)
+	got := replaceManagerInFiltersFrom(filters, "", "newMgr", nil)
 
 	require.Len(t, got, 2)
 	assert.Equal(t, "equals", got[0].Criteria)
@@ -202,7 +202,7 @@ func TestReplaceManagerInFilters_NestedQuery(t *testing.T) {
 		},
 	}
 
-	got := replaceManagerInFilters(filters, "newMgr", nil)
+	got := replaceManagerInFiltersFrom(filters, "", "newMgr", nil)
 	require.Len(t, got, 2)
 
 	require.NotNil(t, got[0].LDAPQuery)
@@ -231,7 +231,7 @@ func TestReplaceManagerInFilters_CollapsesDuplicateManagersInNestedQuery(t *test
 		},
 	}
 
-	got := replaceManagerInFilters(filters, "newMgr", nil)
+	got := replaceManagerInFiltersFrom(filters, "", "newMgr", nil)
 	require.Len(t, got, 1)
 	require.NotNil(t, got[0].LDAPQuery)
 	require.Len(t, got[0].LDAPQuery.Filters, 1)
@@ -540,7 +540,7 @@ func TestBackwardCompatibleRootQueryOptionsCompat(t *testing.T) {
 	assert.True(t, queryHasIndirectReports(query))
 	assert.Equal(t, []string{"pbhattac"}, extractManagersInfoFromQuery(query).UIDs())
 
-	got := replaceManagerInFilters(query.Filters, "alice", query.Options)
+	got := replaceManagerInFiltersFrom(query.Filters, "", "alice", query.Options)
 	require.Len(t, got, 1)
 	assert.Equal(t, "alice", got[0].Value)
 
