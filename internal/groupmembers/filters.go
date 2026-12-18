@@ -7,12 +7,23 @@ import (
 	"github.com/redhat-data-and-ai/usernaut/pkg/clients/ldap/types"
 )
 
-// replaceManagerInFilters returns a copy of filters where manager filters that have
-// include_indirect_reports are rewritten to managerUID. Other filters are left unchanged.
-// Duplicate rewritten manager filters with the same criteria and value are collapsed.
+// replaceManagerInFilters rewrites IR-enabled manager filters to toUID.
+// When fromUID is empty, every IR-enabled manager filter is rewritten.
+// When fromUID is set, only IR-enabled manager filters whose value equals fromUID
+// are rewritten (main-style per-root-manager expansion).
+// Other filters are left unchanged. Duplicate rewritten manager filters with the
+// same criteria and value are collapsed.
 func replaceManagerInFilters(
 	filters []v1alpha1.LDAPFilter,
-	managerUID string,
+	toUID string,
+	inherited *v1alpha1.LDAPQueryOptions,
+) []v1alpha1.LDAPFilter {
+	return replaceManagerInFiltersFrom(filters, "", toUID, inherited)
+}
+
+func replaceManagerInFiltersFrom(
+	filters []v1alpha1.LDAPFilter,
+	fromUID, toUID string,
 	inherited *v1alpha1.LDAPQueryOptions,
 ) []v1alpha1.LDAPFilter {
 	if len(filters) == 0 {
@@ -23,7 +34,7 @@ func replaceManagerInFilters(
 	for _, filter := range filters {
 		if filter.LDAPQuery != nil {
 			// Root options fallbacks do not apply inside nested ldap_query.
-			nested := replaceManagerInNestedQuery(filter.LDAPQuery, managerUID)
+			nested := replaceManagerInNestedQueryFrom(filter.LDAPQuery, fromUID, toUID)
 			result = append(result, v1alpha1.LDAPFilter{
 				LDAPQuery: nested,
 			})
@@ -35,28 +46,74 @@ func replaceManagerInFilters(
 			result = append(result, copied)
 			continue
 		}
-
-		copied.Value = managerUID
-		dedupeKey := strings.ToLower(strings.TrimSpace(filter.Criteria)) + "|" + managerUID
-		if _, ok := seenManagers[dedupeKey]; ok {
+		if fromUID != "" && strings.TrimSpace(filter.Value) != fromUID {
+			result = append(result, copied)
 			continue
 		}
-		seenManagers[dedupeKey] = struct{}{}
+
+		copied.Value = toUID
+
+		if _, ok := seenManagers[toUID]; ok {
+			continue
+		}
+		seenManagers[toUID] = struct{}{}
 		result = append(result, copied)
 	}
 	return result
 }
 
-func replaceManagerInNestedQuery(
+func replaceManagerInNestedQueryFrom(
 	query *v1alpha1.LDAPNestedQuery,
-	managerUID string,
+	fromUID, toUID string,
 ) *v1alpha1.LDAPNestedQuery {
 	if query == nil {
 		return nil
 	}
 	return &v1alpha1.LDAPNestedQuery{
 		Operator: query.Operator,
-		Filters:  replaceManagerInFilters(query.Filters, managerUID, nil),
+		Filters:  replaceManagerInFiltersFrom(query.Filters, fromUID, toUID, nil),
+	}
+}
+
+// extractIRManagerUIDs returns unique manager equals values that have
+// include_indirect_reports (filter options or root options fallback).
+// Nested filters do not inherit root options.
+func extractManagerUIDsFromQueryForIndirectReports(query *v1alpha1.LDAPQuery) []string {
+	if query == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	collectManagerUIDsForIndirectReports(query.Filters, query.Options, seen, &out)
+	return out
+}
+
+func collectManagerUIDsForIndirectReports(
+	filters []v1alpha1.LDAPFilter,
+	inherited *v1alpha1.LDAPQueryOptions,
+	seen map[string]struct{},
+	out *[]string,
+) {
+	for _, filter := range filters {
+		if filter.LDAPQuery != nil {
+			collectManagerUIDsForIndirectReports(filter.LDAPQuery.Filters, nil, seen, out)
+			continue
+		}
+
+		if !managerFilterHasIndirectReports(filter, inherited) {
+			continue
+		}
+
+		uid := strings.TrimSpace(filter.Value)
+		if uid == "" {
+			continue
+		}
+
+		if _, ok := seen[uid]; ok {
+			continue
+		}
+		seen[uid] = struct{}{}
+		*out = append(*out, uid)
 	}
 }
 
@@ -81,6 +138,11 @@ func managerFilterHasIndirectReports(filter v1alpha1.LDAPFilter, inherited *v1al
 	if !isManagerFilter(filter) {
 		return false
 	}
+
+	if filter.Criteria != "equals" {
+		return false
+	}
+
 	if filter.Options != nil {
 		return filter.Options.IncludeIndirectReports
 	}

@@ -47,6 +47,7 @@ import (
 	"github.com/redhat-data-and-ai/usernaut/pkg/clients/gitlab"
 
 	"github.com/redhat-data-and-ai/usernaut/pkg/clients/ldap"
+	ldapTypes "github.com/redhat-data-and-ai/usernaut/pkg/clients/ldap/types"
 	"github.com/redhat-data-and-ai/usernaut/pkg/common/structs"
 	"github.com/redhat-data-and-ai/usernaut/pkg/config"
 	"github.com/redhat-data-and-ai/usernaut/pkg/logger"
@@ -67,7 +68,7 @@ var retryPriority = -200
 
 // QueryMembers resolves an LDAPQuery into member UIDs.
 type QueryMembers interface {
-	Members(ctx context.Context, query *usernautdevv1alpha1.LDAPQuery) ([]string, error)
+	Members(ctx context.Context, query *usernautdevv1alpha1.LDAPQuery) (ldapTypes.QueryMembers, error)
 }
 
 // GroupReconciler reconciles a Group object
@@ -162,7 +163,7 @@ func (r *GroupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	})
 
 	var err error
-	queryMembers := []string{}
+	var queryMembers ldapTypes.QueryMembers
 	if groupCR.Spec.Members.LDAPQuery != nil {
 		queryMembers, err = r.QueryMembers.Members(ctx, groupCR.Spec.Members.LDAPQuery)
 		if err != nil {
@@ -187,7 +188,7 @@ func (r *GroupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 
 	groupCR.SetMissingSubGroups(missingGroups)
 
-	uniqueMembers := r.deduplicateMembers(append(allDeclaredMembers, queryMembers...))
+	uniqueMembers := r.deduplicateMembers(append(allDeclaredMembers, queryMembers.UIDs()...))
 
 	if len(uniqueMembers) == 0 {
 		if len(missingGroups) > 0 {
@@ -266,8 +267,7 @@ type LDAPFetchResult struct {
 	ActiveUserList         []string // UIDs of active users
 }
 
-// fetchLDAPData fetches LDAP data for all unique members and returns the result
-// along with the per-user LDAP data map.
+// fetchLDAPData fetches and classifies members once for backend reconciliation and logging.
 // This function does NOT update any cache indexes - it only fetches data.
 // If the bulk LDAP client returns an error (e.g. server timeout), the entire reconcile
 // should fail so members are not misclassified as missing from LDAP.

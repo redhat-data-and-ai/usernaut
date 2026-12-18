@@ -192,7 +192,7 @@ func buildSimpleFilter(filter v1alpha1.LDAPFilter, baseUserDN string) (string, e
 	}
 }
 
-func (l *LDAPConn) BuildLDAPQueryFromSpecForIncludeManager(
+func (l *LDAPConn) BuildLDAPQueryStringForIncludeManager(
 	ctx context.Context,
 	query *v1alpha1.LDAPQuery,
 ) (string, error) {
@@ -202,10 +202,13 @@ func (l *LDAPConn) BuildLDAPQueryFromSpecForIncludeManager(
 	if query == nil {
 		return "", errors.New("ldap query is nil")
 	}
-	return buildQueryFromSpecForIncludeManager(query, 1)
+	return buildQueryFromSpecForIncludeManager(&v1alpha1.LDAPNestedQuery{
+		Operator: query.Operator,
+		Filters:  query.Filters,
+	}, 1)
 }
 
-func buildQueryFromSpecForIncludeManager(query *v1alpha1.LDAPQuery, depth int) (string, error) {
+func buildQueryFromSpecForIncludeManager(query *v1alpha1.LDAPNestedQuery, depth int) (string, error) {
 	if depth > v1alpha1.MaxLDAPQueryDepth {
 		return "", fmt.Errorf("ldap query nesting exceeds maximum depth of %d", v1alpha1.MaxLDAPQueryDepth)
 	}

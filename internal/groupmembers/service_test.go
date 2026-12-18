@@ -58,6 +58,23 @@ func TestReplaceManagerInFilters_LeavesManagerWithoutIndirectReports(t *testing.
 	assert.Equal(t, "engineer", got[2].Value)
 }
 
+func TestReplaceManagerInFiltersFrom_OnlyMatchingRoot(t *testing.T) {
+	t.Parallel()
+
+	filters := []usernautdevv1alpha1.LDAPFilter{
+		{Key: "manager", Criteria: "equals", Value: "mgrAlpha", Options: irOptions()},
+		{Key: "manager", Criteria: "equals", Value: "mgrBeta", Options: irOptions()},
+		{Key: "title", Criteria: "contains", Value: "engineer"},
+	}
+
+	got := replaceManagerInFiltersFrom(filters, "mgrAlpha", "midMgr", nil)
+
+	require.Len(t, got, 3)
+	assert.Equal(t, "midMgr", got[0].Value)
+	assert.Equal(t, "mgrBeta", got[1].Value)
+	assert.Equal(t, "engineer", got[2].Value)
+}
+
 func TestReplaceManagerInFilters_RootOptionsFallback(t *testing.T) {
 	t.Parallel()
 
@@ -532,22 +549,41 @@ func TestBackwardCompatibleRootQueryOptionsCompat(t *testing.T) {
 	})
 	members, err := service.Members(context.Background(), query)
 	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"alice", "bob", "carol", "pbhattac"}, members)
+	assert.ElementsMatch(t, []string{"alice", "bob", "carol", "pbhattac"}, members.UIDs())
 }
 
 type orgLDAPStub struct {
-	reports        map[string][]string
-	managers       map[string]string
-	bulkMissingUID map[string]struct{} // UIDs omitted from GetBulkUserLDAPData
+	reports map[string][]string
+	// matchingReports is used when the query has non-manager constraints
+	// (e.g. geo=APAC). Nil means every report matches those constraints.
+	matchingReports map[string][]string
+	managers        map[string]string
+	bulkMissingUID  map[string]struct{} // UIDs omitted from GetBulkUserLDAPData
 }
 
 func (s *orgLDAPStub) BuildLDAPQueryString(_ context.Context, query *usernautdevv1alpha1.LDAPQuery) (string, error) {
-	return "mgr:" + managerUIDFromQuery(query), nil
+	uid := managerUIDFromQuery(query)
+	if queryHasNonManagerConstraint(query) {
+		return "mgr:" + uid + "|constrained", nil
+	}
+	return "mgr:" + uid, nil
+}
+
+func (s *orgLDAPStub) BuildLDAPQueryStringForIncludeManager(_ context.Context, query *usernautdevv1alpha1.LDAPQuery) (string, error) {
+	return "uid:" + managerUIDFromQuery(query), nil
 }
 
 func (s *orgLDAPStub) GetQueryMembers(_ context.Context, query string) (types.QueryMembers, error) {
-	uid := strings.TrimPrefix(query, "mgr:")
-	members, ok := s.reports[uid]
+	constrained := strings.HasSuffix(query, "|constrained")
+	uid := strings.TrimSuffix(strings.TrimPrefix(query, "mgr:"), "|constrained")
+
+	var members []string
+	var ok bool
+	if constrained && s.matchingReports != nil {
+		members, ok = s.matchingReports[uid]
+	} else {
+		members, ok = s.reports[uid]
+	}
 	if !ok {
 		return types.QueryMembers{}, nil
 	}
@@ -560,6 +596,28 @@ func (s *orgLDAPStub) GetQueryMembers(_ context.Context, query string) (types.Qu
 		result = append(result, qm)
 	}
 	return result, nil
+}
+
+func queryHasNonManagerConstraint(query *usernautdevv1alpha1.LDAPQuery) bool {
+	if query == nil {
+		return false
+	}
+	return filtersHaveNonManagerConstraint(query.Filters)
+}
+
+func filtersHaveNonManagerConstraint(filters []usernautdevv1alpha1.LDAPFilter) bool {
+	for _, filter := range filters {
+		if filter.LDAPQuery != nil {
+			if filtersHaveNonManagerConstraint(filter.LDAPQuery.Filters) {
+				return true
+			}
+			continue
+		}
+		if strings.TrimSpace(filter.Key) != "" && !strings.EqualFold(strings.TrimSpace(filter.Key), "manager") {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *orgLDAPStub) GetBulkUserLDAPData(_ context.Context, userIDs []string) (map[string]map[string]interface{}, error) {
@@ -607,6 +665,39 @@ func testOrgQuery(opts *usernautdevv1alpha1.LDAPFilterOptions) *usernautdevv1alp
 	}
 }
 
+// TestMembers_IRFindsReportsThroughNonMatchingIntermediate covers the Alice→Bob→Carol
+// case: Bob is outside the extra constraint (e.g. geo) so he is absent from the base
+// search, but Carol (under Bob) matches and must still be included via a manager-only
+// walk over intermediates — matching main's include_indirect_reports behavior.
+func TestMembers_IRFindsReportsThroughNonMatchingIntermediate(t *testing.T) {
+	t.Parallel()
+
+	service := New(&orgLDAPStub{
+		reports: map[string][]string{
+			"alice": {"bob", "dana"}, // bob is a manager; dana is an IC
+			"bob":   {"carol"},
+		},
+		// Constrained query (manager + geo): bob is filtered out, carol and dana match.
+		matchingReports: map[string][]string{
+			"alice": {"dana"},
+			"bob":   {"carol"},
+		},
+	})
+
+	query := &usernautdevv1alpha1.LDAPQuery{
+		Operator: "and",
+		Options:  &usernautdevv1alpha1.LDAPQueryOptions{IncludeIndirectReports: true},
+		Filters: []usernautdevv1alpha1.LDAPFilter{
+			{Key: "manager", Criteria: "equals", Value: "alice"},
+			{Key: "rhatGeo", Criteria: "equals", Value: "APAC"},
+		},
+	}
+
+	got, err := service.Members(context.Background(), query)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"dana", "carol"}, got.UIDs())
+}
+
 func TestMembers_IncludeOnlyManagers(t *testing.T) {
 	t.Parallel()
 
@@ -620,7 +711,7 @@ func TestMembers_IncludeOnlyManagers(t *testing.T) {
 
 	allMembers, err := service.Members(context.Background(), testOrgQuery(irOptions()))
 	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"alice", "bob", "carol", "dave", "eve"}, allMembers)
+	assert.ElementsMatch(t, []string{"alice", "bob", "carol", "dave", "eve"}, allMembers.UIDs())
 
 	managersOnlyQuery := &usernautdevv1alpha1.LDAPQuery{
 		Operator:      "and",
@@ -632,7 +723,7 @@ func TestMembers_IncludeOnlyManagers(t *testing.T) {
 	}
 	managersOnly, err := service.Members(context.Background(), managersOnlyQuery)
 	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"alice", "dave"}, managersOnly)
+	assert.ElementsMatch(t, []string{"alice", "dave"}, managersOnly.UIDs())
 }
 
 func TestMembers_IncludeOnlyManagersWithoutIR(t *testing.T) {
@@ -656,7 +747,7 @@ func TestMembers_IncludeOnlyManagersWithoutIR(t *testing.T) {
 	}
 	got, err := service.Members(context.Background(), query)
 	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"alice"}, got)
+	assert.ElementsMatch(t, []string{"alice"}, got.UIDs())
 }
 
 func TestMembers_InheritedOnlyManagersExcludesFilterManager(t *testing.T) {
@@ -682,7 +773,7 @@ func TestMembers_InheritedOnlyManagersExcludesFilterManager(t *testing.T) {
 
 	got, err := service.Members(context.Background(), query)
 	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"alice", "dave"}, got)
+	assert.ElementsMatch(t, []string{"alice", "dave"}, got.UIDs())
 }
 
 func TestMembers_RootOptionsFallback(t *testing.T) {
@@ -710,7 +801,7 @@ func TestMembers_RootOptionsFallback(t *testing.T) {
 
 	got, err := service.Members(context.Background(), query)
 	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"alice", "dave", "pbhattac"}, got)
+	assert.ElementsMatch(t, []string{"alice", "dave", "pbhattac"}, got.UIDs())
 }
 
 func TestMembers_IncludeOnlyManagersOfResult(t *testing.T) {
@@ -736,7 +827,7 @@ func TestMembers_IncludeOnlyManagersOfResult(t *testing.T) {
 
 	got, err := service.Members(context.Background(), query)
 	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"pbhattac", "otherboss"}, got)
+	assert.ElementsMatch(t, []string{"pbhattac", "otherboss"}, got.UIDs())
 }
 
 func TestMembers_IncludeManagersOfResult(t *testing.T) {
@@ -762,7 +853,7 @@ func TestMembers_IncludeManagersOfResult(t *testing.T) {
 
 	got, err := service.Members(context.Background(), query)
 	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"alice", "bob", "pbhattac", "otherboss"}, got)
+	assert.ElementsMatch(t, []string{"alice", "bob", "pbhattac", "otherboss"}, got.UIDs())
 }
 
 func TestFetchUsersByUID_DropsUsersAbsentFromBulk(t *testing.T) {

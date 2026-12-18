@@ -71,7 +71,7 @@ type LDAPClient interface {
 	GetQueryMembers(ctx context.Context, query string) (types.QueryMembers, error)
 	BuildLDAPQueryString(ctx context.Context, query *v1alpha1.LDAPQuery) (string, error)
 	GetUserLDAPDataByEmail(ctx context.Context, email string) (map[string]interface{}, error)
-	BuildLDAPQueryFromSpecForIncludeManager(ctx context.Context, query *v1alpha1.LDAPQuery) (string, error)
+	BuildLDAPQueryStringForIncludeManager(ctx context.Context, query *v1alpha1.LDAPQuery) (string, error)
 }
 
 // InitLdap initializes a connection to the LDAP server using the provided configuration.
