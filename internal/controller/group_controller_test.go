@@ -25,7 +25,7 @@ import (
 	"github.com/golang/mock/gomock"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -194,7 +194,7 @@ var _ = Describe("Group Controller", func() {
 		BeforeEach(func() {
 			By("creating the custom resource for the Kind Group")
 			err := k8sClient.Get(ctx, typeNamespacedName, group)
-			if err != nil && errors.IsNotFound(err) {
+			if err != nil && apierrors.IsNotFound(err) {
 				resource := &usernautdevv1alpha1.Group{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      resourceName,
@@ -456,7 +456,7 @@ var _ = Describe("Group Controller", func() {
 
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, nn, &usernautdevv1alpha1.Group{})
-				return errors.IsNotFound(err)
+				return apierrors.IsNotFound(err)
 			}).Should(BeTrue())
 		})
 
@@ -483,7 +483,7 @@ var _ = Describe("Group Controller", func() {
 
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, nn, &usernautdevv1alpha1.Group{})
-				return errors.IsNotFound(err)
+				return apierrors.IsNotFound(err)
 			}).Should(BeTrue())
 		})
 
@@ -544,7 +544,7 @@ var _ = Describe("Group Controller", func() {
 
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, nn, &usernautdevv1alpha1.Group{})
-				return errors.IsNotFound(err)
+				return apierrors.IsNotFound(err)
 			}).Should(BeTrue())
 		})
 	})
