@@ -48,6 +48,7 @@ import (
 
 	usernautdevv1alpha1 "github.com/redhat-data-and-ai/usernaut/api/v1alpha1"
 	"github.com/redhat-data-and-ai/usernaut/internal/controller"
+	"github.com/redhat-data-and-ai/usernaut/internal/groupmembers"
 	"github.com/redhat-data-and-ai/usernaut/pkg/cache"
 	"github.com/redhat-data-and-ai/usernaut/pkg/clients"
 	"github.com/redhat-data-and-ai/usernaut/pkg/clients/ldap"
@@ -214,13 +215,14 @@ func main() {
 	}
 
 	if err = (&controller.GroupReconciler{
-		Client:            mgr.GetClient(),
-		Scheme:            mgr.GetScheme(),
-		AppConfig:         appConf,
-		Store:             dataStore,
-		LdapConn:          ldapConn,
-		CacheMutex:        sharedCacheMutex,
-		WatchedNamespaces: namespaces,
+		Client:              mgr.GetClient(),
+		Scheme:              mgr.GetScheme(),
+		AppConfig:           appConf,
+		Store:               dataStore,
+		LdapConn:            ldapConn,
+		GroupMembersService: groupmembers.New(ldapConn),
+		CacheMutex:          sharedCacheMutex,
+		WatchedNamespaces:   namespaces,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Group")
 		os.Exit(1)

@@ -49,7 +49,7 @@ ldap:
   # Only Rover in opted-in namespaces reconciles service-account members.
   # serviceAccountObjectFilter: "(objectClass=serviceAccount)"
   # Returned attributes; uid is requested automatically.
-  attributes: ["mail", "uid", "cn", "sn", "displayName"]
+  attributes: ["mail", "uid", "cn", "sn", "displayName", "manager"]
   bindUsername: file|/path/to/ldap_key
   bindPassword: file|/path/to/ldap_secret
 
