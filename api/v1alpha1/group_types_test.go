@@ -34,17 +34,17 @@ func TestGroupUpdateValidationFailed(t *testing.T) {
 func TestGroupSpecApproversDeepCopy(t *testing.T) {
 	group := &Group{
 		Spec: GroupSpec{
-			Approvers: []string{"ewright", "amickel"},
+			Approvers: []string{"testapprover1", "testapprover2"},
 		},
 	}
 
 	copiedGroup := group.DeepCopy()
-	if len(copiedGroup.Spec.Approvers) != 2 || copiedGroup.Spec.Approvers[0] != "ewright" || copiedGroup.Spec.Approvers[1] != "amickel" {
+	if len(copiedGroup.Spec.Approvers) != 2 || copiedGroup.Spec.Approvers[0] != "testapprover1" || copiedGroup.Spec.Approvers[1] != "testapprover2" {
 		t.Fatalf("unexpected approvers in copied group: %#v", copiedGroup.Spec.Approvers)
 	}
 
 	group.Spec.Approvers[0] = "changed"
-	if copiedGroup.Spec.Approvers[0] != "ewright" {
+	if copiedGroup.Spec.Approvers[0] != "testapprover1" {
 		t.Fatalf("expected copied approvers to be independent, got %#v", copiedGroup.Spec.Approvers)
 	}
 }

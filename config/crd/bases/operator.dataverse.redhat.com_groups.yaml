@@ -49,8 +49,10 @@ spec:
               approvers:
                 description: Approvers lists LDAP UIDs responsible for this Group.
                 items:
+                  minLength: 1
                   type: string
                 type: array
+                x-kubernetes-list-type: set
               backends:
                 items:
                   properties:
