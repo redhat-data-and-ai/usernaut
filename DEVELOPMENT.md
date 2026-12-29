@@ -260,8 +260,8 @@ metadata:
 spec:
   group_name: "dataverse-platform-team" # group name should match CR name
   approvers: # Optional LDAP UIDs responsible for this Group
-    - "jsmith"
-    - "mjohnson"
+    - "testapprover1"
+    - "testapprover2"
   members:
     users: # Direct user members (LDAP usernames)
       - "jsmith"
