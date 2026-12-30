@@ -70,7 +70,12 @@ type LDAPOptions struct {
 
 // GroupSpec defines the desired state of Group
 type GroupSpec struct {
-	GroupName   string       `json:"group_name"`
+	GroupName string `json:"group_name"`
+	// Approvers lists LDAP UIDs responsible for this Group.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:items:MinLength=1
+	Approvers   []string     `json:"approvers,omitempty"`
 	Members     Members      `json:"members"`
 	GroupParams []GroupParam `json:"group_params,omitempty"`
 	Backends    []Backend    `json:"backends"`
