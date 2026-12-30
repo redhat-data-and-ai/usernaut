@@ -8,8 +8,6 @@ metadata:
   namespace: usernaut
 spec:
   group_name: dataverse-aggregate-mygroup
-  approvers:
-    - bdebnath
   members:
    users:
     - subhatta
