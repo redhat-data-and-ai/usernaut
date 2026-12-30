@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/redhat-data-and-ai/usernaut/internal/controller/periodicjobs"
+	"github.com/redhat-data-and-ai/usernaut/pkg/alerts"
 	"github.com/redhat-data-and-ai/usernaut/pkg/cache"
 	"github.com/redhat-data-and-ai/usernaut/pkg/clients"
 	"github.com/redhat-data-and-ai/usernaut/pkg/clients/ldap"
@@ -36,6 +37,8 @@ func NewPeriodicTasksReconciler(
 	dataStore *store.Store,
 	ldapClient ldap.LDAPClient,
 	backendClients map[string]clients.Client,
+	alertDispatcher *alerts.Dispatcher,
+	alertDeliveryInterval time.Duration,
 ) (*PeriodicTasksReconciler, error) {
 	periodicTaskManager := periodicjobs.NewPeriodicTaskManager()
 
@@ -47,6 +50,9 @@ func NewPeriodicTasksReconciler(
 		backendClients,
 	)
 	userOffboardingJob.AddToPeriodicTaskManager(periodicTaskManager)
+
+	alertDeliveryJob := periodicjobs.NewAlertDeliveryJob(alertDispatcher, alertDeliveryInterval)
+	alertDeliveryJob.AddToPeriodicTaskManager(periodicTaskManager)
 
 	return &PeriodicTasksReconciler{
 		Client:      k8sClient,

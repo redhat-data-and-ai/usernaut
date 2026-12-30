@@ -65,6 +65,27 @@ cache:
     username: ""
     password: ""
 
+# Guardrail alerts are opt-in. The webhook accepts the generic alert event
+# payload and can be a local receiver during development or Console in production.
+alerts:
+  enabled: false
+  membershipChange:
+    thresholdPercent: 50
+  delivery:
+    enabled: false
+    # First retry delay and periodic pending-delivery scan cadence.
+    retryInterval: "1m"
+    maxBackoff: "1h"
+    maxAttempts: 12
+    maxAge: "24h"
+    jitterPercent: 20
+    # Retain exhausted, permanently rejected, or configuration-blocked events.
+    parkedRetention: "720h"
+    webhook:
+      url: ""
+      timeout: "10s"
+      headers: {}
+
 httpClient:
   connectionPoolConfig:
     timeout: 10000

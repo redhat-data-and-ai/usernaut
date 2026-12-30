@@ -41,11 +41,10 @@ import (
 
 	usernautdevv1alpha1 "github.com/redhat-data-and-ai/usernaut/api/v1alpha1"
 	"github.com/redhat-data-and-ai/usernaut/internal/controller/controllerutils"
+	"github.com/redhat-data-and-ai/usernaut/pkg/alerts"
 	"github.com/redhat-data-and-ai/usernaut/pkg/clients"
-
 	"github.com/redhat-data-and-ai/usernaut/pkg/clients/fivetran"
 	"github.com/redhat-data-and-ai/usernaut/pkg/clients/gitlab"
-
 	"github.com/redhat-data-and-ai/usernaut/pkg/clients/ldap"
 	"github.com/redhat-data-and-ai/usernaut/pkg/common/structs"
 	"github.com/redhat-data-and-ai/usernaut/pkg/config"
@@ -78,6 +77,7 @@ type GroupReconciler struct {
 	// (user:groups reverse index, group members) are atomic.
 	// This mutex is shared across components and passed from main.go.
 	CacheMutex *sync.RWMutex
+	Alerts     *alerts.Evaluator
 }
 
 //nolint:lll
@@ -246,6 +246,8 @@ func (r *GroupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		log.Info("All backends succeeded, updating cache indexes")
 		if err := r.updateCacheIndexes(ctx, groupCR.Spec.GroupName, ldapResult, log); err != nil {
 			log.WithError(err).Error("error updating cache indexes")
+		} else {
+			r.evaluateMembershipChange(ctx, groupCR, ldapResult, log)
 		}
 	} else {
 		log.Warn("Backend errors detected, skipping cache index updates (all-or-nothing)")
@@ -266,6 +268,28 @@ func (r *GroupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	}
 
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+func (r *GroupReconciler) evaluateMembershipChange(
+	ctx context.Context,
+	groupCR *usernautdevv1alpha1.Group,
+	ldapResult *LDAPFetchResult,
+	log *logrus.Entry,
+) {
+	if r.Alerts == nil {
+		return
+	}
+	if err := r.Alerts.EvaluateMembershipChange(ctx, alerts.MembershipChangeInput{
+		Group: alerts.Group{
+			Name:      groupCR.Name,
+			Namespace: groupCR.Namespace,
+			GroupName: groupCR.Spec.GroupName,
+		},
+		Approvers: groupCR.Spec.Approvers,
+		Members:   ldapResult.CurrentMembers,
+	}); err != nil {
+		log.WithError(err).Error("alert event delivery failed; event is retained for retry or investigation")
+	}
 }
 
 // LDAPFetchResult contains the results of LDAP data fetching
@@ -919,6 +943,13 @@ func (r *GroupReconciler) handleDeletion(ctx context.Context, groupCR *usernautd
 
 		if err := r.deleteBackendsTeam(ctx, groupCR, log); err != nil {
 			return err
+		}
+		if r.Alerts != nil {
+			if err := r.Alerts.DeleteMembershipBaseline(ctx, alerts.Group{
+				Name: groupCR.Name, Namespace: groupCR.Namespace, GroupName: groupCR.Spec.GroupName,
+			}); err != nil {
+				log.WithError(err).Warn("failed to remove alert membership baseline during Group deletion")
+			}
 		}
 
 		controllerutil.RemoveFinalizer(groupCR, groupFinalizer)

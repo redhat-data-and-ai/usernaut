@@ -24,11 +24,89 @@ import (
 	"os"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMembershipChangeAlertThresholdValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		threshold float64
+		wantError bool
+	}{
+		{name: "zero is valid", threshold: 0},
+		{name: "fifty is valid", threshold: 50},
+		{name: "one hundred is valid", threshold: 100},
+		{name: "negative is invalid", threshold: -1, wantError: true},
+		{name: "above one hundred is invalid", threshold: 101, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := MembershipChangeAlertConfig{ThresholdPercent: tc.threshold}.ValidThresholdPercent()
+			if tc.wantError {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestAlertDeliveryRetryPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		config    AlertDeliveryConfig
+		wantError bool
+	}{
+		{name: "defaults"},
+		{name: "explicit valid policy", config: AlertDeliveryConfig{
+			RetryInterval: "2m", MaxBackoff: "30m", MaxAttempts: 5, MaxAge: "12h", JitterPercent: 10,
+		}},
+		{name: "zero retry interval", config: AlertDeliveryConfig{RetryInterval: "0s"}, wantError: true},
+		{name: "negative retry interval", config: AlertDeliveryConfig{RetryInterval: "-1s"}, wantError: true},
+		{
+			name:      "maximum backoff below retry interval",
+			config:    AlertDeliveryConfig{RetryInterval: "2m", MaxBackoff: "1m"},
+			wantError: true,
+		},
+		{name: "negative attempts", config: AlertDeliveryConfig{MaxAttempts: -1}, wantError: true},
+		{name: "zero maximum age", config: AlertDeliveryConfig{MaxAge: "0s"}, wantError: true},
+		{name: "zero parked retention", config: AlertDeliveryConfig{ParkedRetention: "0s"}, wantError: true},
+		{name: "invalid jitter", config: AlertDeliveryConfig{JitterPercent: 101}, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy, err := tc.config.RetryPolicy()
+			if tc.wantError {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Positive(t, policy.InitialBackoff)
+			require.Positive(t, policy.MaxBackoff)
+			require.Positive(t, policy.MaxAge)
+			require.Positive(t, policy.MaxAttempts)
+			require.Positive(t, policy.ParkedRetention)
+		})
+	}
+
+	policy, err := (AlertDeliveryConfig{
+		RetryInterval:   "2m",
+		MaxBackoff:      "30m",
+		MaxAttempts:     5,
+		MaxAge:          "12h",
+		JitterPercent:   10,
+		ParkedRetention: "72h",
+	}).RetryPolicy()
+	require.NoError(t, err)
+	assert.Equal(t, 2*time.Minute, policy.InitialBackoff)
+	assert.Equal(t, 30*time.Minute, policy.MaxBackoff)
+	assert.Equal(t, 5, policy.MaxAttempts)
+	assert.Equal(t, 12*time.Hour, policy.MaxAge)
+	assert.Equal(t, 10.0, policy.JitterPercent)
+	assert.Equal(t, 72*time.Hour, policy.ParkedRetention)
+}
 
 type TestConfig struct {
 	AppEnv   string
