@@ -2,7 +2,11 @@ package redis
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/redis/go-redis/extra/redisotel/v9"
@@ -16,6 +20,34 @@ type Config struct {
 	Database int32
 	Username string
 	Password string
+	TLS      *TLSConfig `yaml:"tls" mapstructure:"tls"`
+}
+
+// TLSConfig controls server certificate verification for Redis connections.
+type TLSConfig struct {
+	Enabled bool   `yaml:"enabled" mapstructure:"enabled"`
+	CAFile  string `yaml:"caFile" mapstructure:"caFile"`
+}
+
+func (c *Config) tlsConfig() (*tls.Config, error) {
+	if c.TLS == nil || !c.TLS.Enabled {
+		return nil, nil
+	}
+
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: c.Host}
+	if c.TLS.CAFile == "" {
+		return cfg, nil
+	}
+
+	certs, err := os.ReadFile(c.TLS.CAFile)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read Redis CA file: %w", err)
+	}
+	cfg.RootCAs = x509.NewCertPool()
+	if !cfg.RootCAs.AppendCertsFromPEM(certs) {
+		return nil, fmt.Errorf("no valid PEM certificates in Redis CA file %q", c.TLS.CAFile)
+	}
+	return cfg, nil
 }
 
 // RedisCache holds the handler for the redisclient and auxiliary info
@@ -29,12 +61,17 @@ func NewCache(config *Config) (*RedisCache, error) {
 		config = getDefaultConfig()
 	}
 
+	tlsConfig, err := config.tlsConfig()
+	if err != nil {
+		return nil, err
+	}
 	addr := fmt.Sprintf("%s:%s", config.Host, config.Port)
 	options := &redis.UniversalOptions{
-		Addrs:    []string{addr},
-		Username: config.Username,
-		Password: config.Password,
-		DB:       int(config.Database),
+		Addrs:     []string{addr},
+		Username:  config.Username,
+		Password:  config.Password,
+		DB:        int(config.Database),
+		TLSConfig: tlsConfig,
 	}
 
 	redisClient := redis.NewUniversalClient(options)
@@ -47,18 +84,26 @@ func NewCache(config *Config) (*RedisCache, error) {
 		return nil, fmt.Errorf("failed to instrument redis metrics: %w", err)
 	}
 
-	rc := RedisCache{
-		client: redisClient,
-	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, err := rc.client.Ping(ctx).Result()
-	if err != nil {
-		return nil, fmt.Errorf("ping failed: %w", err)
+
+	return newCache(ctx, redisClient)
+}
+
+func newCache(ctx context.Context, client redis.UniversalClient) (*RedisCache, error) {
+	rc := &RedisCache{
+		client: client,
 	}
 
-	return &rc, nil
+	if err := rc.client.Ping(ctx).Err(); err != nil {
+		pingErr := fmt.Errorf("ping failed: %w", err)
+		if closeErr := rc.client.Close(); closeErr != nil {
+			return nil, errors.Join(pingErr, fmt.Errorf("failed to close redis client: %w", closeErr))
+		}
+		return nil, pingErr
+	}
+
+	return rc, nil
 }
 
 func getDefaultConfig() *Config {
