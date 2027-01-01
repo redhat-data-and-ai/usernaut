@@ -48,6 +48,7 @@ import (
 
 	usernautdevv1alpha1 "github.com/redhat-data-and-ai/usernaut/api/v1alpha1"
 	"github.com/redhat-data-and-ai/usernaut/internal/controller"
+	"github.com/redhat-data-and-ai/usernaut/pkg/alerts"
 	"github.com/redhat-data-and-ai/usernaut/pkg/cache"
 	"github.com/redhat-data-and-ai/usernaut/pkg/clients"
 	"github.com/redhat-data-and-ai/usernaut/pkg/clients/ldap"
@@ -207,6 +208,40 @@ func main() {
 
 	// Create store layer that wraps cache with prefixed keys and encapsulated operations
 	dataStore := store.New(cache)
+	if err := appConf.Alerts.MembershipChange.ValidThresholdPercent(); err != nil {
+		setupLog.Error(
+			err,
+			"invalid membership-change threshold; using default",
+			"value",
+			appConf.Alerts.MembershipChange.ThresholdPercent,
+		)
+		appConf.Alerts.MembershipChange.ThresholdPercent = 50
+	}
+
+	var alertNotifier alerts.Notifier
+	if appConf.Alerts.Delivery.Enabled {
+		webhookNotifier, webhookErr := alerts.NewWebhookNotifier(appConf.Alerts.Delivery.Webhook)
+		if webhookErr != nil {
+			setupLog.Error(webhookErr, "unable to configure alert webhook notifier")
+		} else if webhookNotifier == nil {
+			setupLog.Info(
+				"alert delivery enabled without a webhook URL; events will be retained until a valid notifier is configured",
+			)
+		} else {
+			alertNotifier = webhookNotifier
+		}
+	}
+	retryPolicy, retryPolicyErr := appConf.Alerts.Delivery.RetryPolicy()
+	if retryPolicyErr != nil {
+		setupLog.Error(retryPolicyErr, "invalid alert retry configuration; using safe defaults")
+		retryPolicy = config.DefaultAlertRetryPolicy()
+	}
+	alertDispatcher := alerts.NewDispatcher(cache, alertNotifier, retryPolicy)
+	alertEvaluator := alerts.NewEvaluator(cache, appConf.Alerts, alertDispatcher)
+	periodicAlertDispatcher := alertDispatcher
+	if !appConf.Alerts.Delivery.Enabled {
+		periodicAlertDispatcher = nil
+	}
 
 	if err = preloadCache(*appConf, dataStore, sharedCacheMutex); err != nil {
 		setupLog.Error(err, "failed to preload cache")
@@ -220,6 +255,7 @@ func main() {
 		Store:             dataStore,
 		LdapConn:          ldapConn,
 		CacheMutex:        sharedCacheMutex,
+		Alerts:            alertEvaluator,
 		WatchedNamespaces: namespaces,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Group")
@@ -241,7 +277,8 @@ func main() {
 	}
 
 	ptr, err := controller.NewPeriodicTasksReconciler(
-		mgr.GetClient(), sharedCacheMutex, cache, dataStore, ldapConn, backendClients)
+		mgr.GetClient(), sharedCacheMutex, cache, dataStore, ldapConn, backendClients,
+		periodicAlertDispatcher, retryPolicy.InitialBackoff)
 	if err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "PeriodicTasks")
 		os.Exit(1)
